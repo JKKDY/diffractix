@@ -47,8 +47,7 @@ Concrete calls return NumPy arrays or ordinary scalars. A private pair of real S
 expressions represents complex traced values, including during Gaussian
 propagation. Concrete beam results retain their existing complex representation.
 The pair carries `re + 1j * im` when both parts are supported graph inputs.
-Declaring complex parameters remains a separate graph feature described in §12 of
-[Future ideas](future-ideas.md).
+Declaring complex design variables is a separate graph feature, `ComplexParameter`.
 
 CasADi's value and derivative transforms share a trace per function and input
 signature, then compile CasADi functions for the requested outputs. SciPy SLSQP

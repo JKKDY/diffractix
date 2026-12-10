@@ -2,7 +2,7 @@
 .md-typeset h2 {
   margin-top: 2.8em;
   padding-top: 0.85em;
-  border-top: 1px solid var(--md-default-fg-color--lighter);
+  border-top: 1px solid var(--diffractix-line, var(--md-default-fg-color--lighter));
   font-weight: 650;
 }
 
@@ -25,7 +25,7 @@
 .md-typeset > .doc.doc-object > .doc-heading {
   margin-top: 0;
   padding: 1rem 1.2rem;
-  border: 1px solid var(--md-default-fg-color--lighter);
+  border: 1px solid var(--diffractix-line, var(--md-default-fg-color--lighter));
   border-inline-start: 4px solid var(--md-accent-fg-color);
   color: var(--md-default-fg-color);
   font-size: 1.15rem;
@@ -47,7 +47,7 @@
 .md-typeset .doc-contents .doc-object {
   margin-top: 2.5rem;
   padding-top: 1rem;
-  border-top: 1px solid var(--md-default-fg-color--lighter);
+  border-top: 1px solid var(--diffractix-line, var(--md-default-fg-color--lighter));
 }
 
 .md-typeset .doc-section-title {
@@ -186,6 +186,33 @@
   }
 }
 
+/* Animate the active marker independently of the link text. */
+.md-tabs__list.has-moving-marker,
+.md-sidebar--primary .md-sidebar__inner.has-moving-marker {
+  position: relative;
+  isolation: isolate;
+}
+
+.md-tabs .md-tabs__item--active {
+  transition: none;
+}
+
+.md-tabs .md-tabs__item.md-tabs__item--active.has-moving-marker {
+  border-bottom-color: transparent;
+}
+
+.md-sidebar--primary .md-nav--primary .md-nav__item .md-nav__link--active.has-moving-marker {
+  background: transparent;
+}
+
+.diffractix-menu-marker {
+  position: absolute;
+  list-style: none;
+  z-index: -1;
+  pointer-events: none;
+  transform-origin: top left;
+}
+
 /* Diffractix Studio's warm surfaces and terracotta accents. */
 [data-md-color-scheme="default"] {
   --md-default-bg-color: #f9f8f3;
@@ -209,25 +236,59 @@
   --md-code-hl-string-color: #1b794a;
 }
 
-/* The extra attribute outranks the theme's per-primary-color link rule. */
+/* Studio Charcoal with brighter surfaces for reading. */
 [data-md-color-scheme="slate"][data-md-color-primary] {
-  --diffractix-nav-active-fg: #e9ab91;
-  --diffractix-nav-active-bg: #42372f;
-  --md-default-bg-color: #1c211e;
-  --md-default-bg-color--light: #222923;
-  --md-default-fg-color: #f4f1e9;
-  --md-default-fg-color--light: #cbd5c8;
-  --md-default-fg-color--lighter: #6a7a6b;
-  --md-default-fg-color--lightest: #404d43;
-  --md-primary-fg-color: #e9ab91;
-  --md-accent-fg-color: #e9ab91;
-  --md-typeset-a-color: #e9ab91;
-  --md-code-bg-color: #2a312c;
-  --md-code-hl-keyword-color: #749ae3;
-  --md-code-hl-constant-color: #9e8fe5;
-  --md-code-hl-function-color: #cc7bdb;
-  --md-code-hl-number-color: #e9796d;
-  --md-code-hl-special-color: #f16e9a;
+  --diffractix-line: #313638;
+  --diffractix-nav-active-fg: #dfb398;
+  --diffractix-nav-active-bg: #47403a;
+  --md-default-bg-color: #1c1f20;
+  --md-default-bg-color--light: #25292b;
+  --md-default-fg-color: #e4e7e8;
+  --md-default-fg-color--light: #b8c0c3;
+  --md-default-fg-color--lighter: #868f92;
+  --md-default-fg-color--lightest: var(--diffractix-line);
+  --md-primary-fg-color: var(--diffractix-nav-active-fg);
+  --md-accent-fg-color: var(--diffractix-nav-active-fg);
+  --md-accent-fg-color--transparent: var(--diffractix-nav-active-bg);
+  --md-accent-bg-color: var(--md-default-bg-color);
+  --md-typeset-a-color: var(--diffractix-nav-active-fg);
+  --md-typeset-mark-color: var(--diffractix-nav-active-bg);
+  --md-typeset-table-color: var(--diffractix-line);
+  --md-typeset-table-color--light: var(--md-default-bg-color--light);
+  --md-code-fg-color: var(--md-default-fg-color);
+  --md-code-bg-color: #171a1b;
+  --md-code-bg-color--light: var(--md-code-bg-color);
+  --md-code-bg-color--lighter: var(--md-code-bg-color);
+  --md-code-hl-color: var(--md-accent-fg-color);
+  --md-code-hl-color--light: var(--diffractix-nav-active-bg);
+  --md-code-hl-keyword-color: var(--md-accent-fg-color);
+  --md-code-hl-constant-color: #c6b5df;
+  --md-code-hl-function-color: #d3add4;
+  --md-code-hl-number-color: #e4a397;
+  --md-code-hl-special-color: #e4a5b8;
+  --md-code-hl-string-color: #c0c6a5;
+  /* Zensical's search dialog consumes RGB channels. */
+  --color-foreground: 228 231 232;
+  --color-background: 37 41 43;
+  --color-background-subtle: 49 54 56;
+  --color-backdrop: 23 26 27;
+}
+
+[data-md-color-scheme="slate"] .md-search__button {
+  background-color: var(--md-default-bg-color);
+}
+
+[data-md-color-scheme="slate"] .md-search__button:is(:focus, :hover) {
+  background-color: var(--diffractix-nav-active-bg);
+}
+
+[data-md-color-scheme="slate"] :is(.md-tooltip, .md-tooltip2) {
+  --md-default-bg-color: var(--md-default-bg-color--light);
+}
+
+[data-md-color-scheme="slate"] :where(a, button, input, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--md-accent-fg-color);
+  outline-offset: 2px;
 }
 
 [data-md-color-scheme="default"] .md-nav__link--active {
@@ -265,7 +326,7 @@
 
 .md-typeset table:not([class]) th,
 .md-typeset table:not([class]) td {
-  border-color: var(--md-default-fg-color--lighter);
+  border-color: var(--diffractix-line, var(--md-default-fg-color--lighter));
 }
 
 [data-md-color-scheme="slate"] .md-typeset a,
@@ -297,7 +358,7 @@
 
   .md-typeset .doc-contents tr {
     padding: 0.4rem 0;
-    border-bottom: 1px solid var(--md-default-fg-color--lighter);
+    border-bottom: 1px solid var(--diffractix-line, var(--md-default-fg-color--lighter));
   }
 
   .md-typeset .doc-contents td {

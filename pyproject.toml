@@ -65,6 +65,11 @@ dev = [
     "ruff==0.17.4",  # keep in step with .pre-commit-config.yaml
     "pre-commit",
 ]
+standard = [
+    "jax>=0.4.30",
+    "scipy>=1.11.2",
+    "matplotlib>=3.8",
+]
 # Build the documentation: zensical build --clean --strict (see zensical.toml).
 docs = [
     "matplotlib>=3.8",
