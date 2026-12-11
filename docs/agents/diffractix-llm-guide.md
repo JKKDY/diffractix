@@ -176,7 +176,7 @@ from diffractix import Constraint, Objective, Solver
 
 symbolic = simulation.symbolic
 solver = Solver(simulation)
-solver.target(symbolic.final.x)  # residual: minimize x**2
+solver.target(symbolic.final.x)  # residual: minimize scaled x**2
 solver.target(value=symbolic[lens].after.x, target=0.002, scale=0.002,
               label="Lens height")
 solver.target(Objective(lens.f - 0.1, weight=0.5, label="Preferred focal length"))
@@ -184,15 +184,15 @@ solver.require(lens.f >= 0.05)
 solver.require(symbolic[plane].after.x <= 0.001, label="Maximum image position")
 ```
 
-`target(*residuals)` minimizes the sum of weighted squared residual entries.
+`target(*residuals)` minimizes the sum of weighted squared scaled residuals.
 `target(value=..., target=..., weight=2)` (and `target(residual, weight=2)`) sets the
-weight of that one objective; the default is 1.
-`Objective(expression_or_callable, weight=1.0, label=None)` sets a weight and
-label. `target(value=..., target=..., scale=..., label=...)` creates the residual
-`(value-target)/scale`. If scale is omitted, it defaults elementwise to
-`abs(target)` for nonzero targets and 1 for zero targets. Explicit nonzero scale
-is recommended for a zero target. Numerical array target and scale values are
-supported with broadcasting; every scale entry must be nonzero.
+weight of that one objective. The default is 1.
+`Objective(expression_or_callable, weight=1.0, label=None, scale=None)` holds a
+raw residual. `target(value=..., target=..., scale=..., label=...)` creates the
+raw residual `value - target`. When scale is omitted, the first solve uses the
+absolute starting residual per component, with a fallback of 1 for zero or
+non-finite components. Array targets and explicit scales support broadcasting.
+Explicit scales must be finite and nonzero.
 
 `require(comparison)` accepts a graph comparison; a label can name one comparison.
 For a bounded callable or two-sided constraint, use

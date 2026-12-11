@@ -191,22 +191,22 @@ solver = Solver(simulation)
 sim = simulation.symbolic  # the result as expressions, for objectives and constraints
 
 # Beam radius at every station, then a focused spot with its waist on the workpiece.
-# The default scale of a target is its own size, so these are relative errors.
+# Scale each radius error by its target size.
 for station, radius in stations:
-    solver.target(value=sim[station].after.w, target=radius, label=f"{station.label} beam radius")
-solver.target(value=sim[workpiece].after.w, target=FOCUS_RADIUS, label="Workpiece spot radius")
+    solver.target(value=sim[station].after.w, target=radius, scale=radius, label=f"{station.label} beam radius")
+solver.target(value=sim[workpiece].after.w, target=FOCUS_RADIUS, scale=FOCUS_RADIUS,
+              label="Workpiece spot radius")
 solver.target(value=sim[workpiece].after.z0, target=0.0, scale=target_focus.z_r,
               label="Workpiece waist position")
 
 # Soft manufacturing preferences remove otherwise arbitrary freedom: symmetric
 # biconvex lenses, about 6 mm centre thickness, familiar crystal lengths. Symmetry
-# targets zero, which has no size of its own, so it states the asymmetry that counts
-# as a full error (100 mm); the others are relative to their target by default.
+# uses 100 mm as its reference error. The thicknesses use their target sizes.
 for lens in thick_lenses:
     solver.target(value=lens.R1 + lens.R2, target=0, scale=100 * mm, label=f"{lens.label} surface symmetry")
-    solver.target(value=lens.d, target=6 * mm, label=f"{lens.label} preferred thickness")
-solver.target(value=aom.d, target=10 * mm, label="AOM preferred crystal thickness")
-solver.target(value=eom.d, target=14 * mm, label="EOM preferred crystal thickness")
+    solver.target(value=lens.d, target=6 * mm, scale=6 * mm, label=f"{lens.label} preferred thickness")
+solver.target(value=aom.d, target=10 * mm, scale=10 * mm, label="AOM preferred crystal thickness")
+solver.target(value=eom.d, target=14 * mm, scale=14 * mm, label="EOM preferred crystal thickness")
 # --8<-- [end:targets]
 
 

@@ -15,7 +15,7 @@ def test_vector_optical_constraints_and_scalar_target_solve_together(use_jit):
     solution = solver.solve(optimizer="scipy", jit=use_jit, options={"ftol": 1e-12})
     assert solution.success and solution.feasible
     assert solution.run().final.x == pytest.approx(0.4, abs=1e-7)
-    assert solution.cost == pytest.approx(0.36, abs=1e-7)
+    assert solution.cost == pytest.approx((0.6 / 0.7) ** 2, abs=1e-7)
     vector = [entry for entry in solution.constraints if entry.value.shape == (2,)][0]
     assert vector.satisfied
     np.testing.assert_allclose(vector.value, solution.run().final.vector)

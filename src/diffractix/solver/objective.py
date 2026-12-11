@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from diffractix.graph import Node, Symbol, SymbolicControlFlowError, precompile, walk_ast
+from diffractix.graph import Node, Symbol, SymbolicControlFlowError, walk_ast
 from .utils import callable_arity
 
 
@@ -16,7 +17,7 @@ class Objective:
     """A soft optimization objective: one or more residuals, weighted in the total cost.
 
     Pass it to :meth:`Solver.target`. The total cost is the sum, over every
-    objective, of ``weight * sum(residual**2)``.
+    objective, of ``weight * sum((residual / scale)**2)``.
 
     Parameters
     ----------
@@ -27,13 +28,18 @@ class Objective:
         Multiplies the squared residual in the total cost. Defaults to 1.
     label : str, optional
         Name used in reports.
+    scale : float or array_like, optional
+        Divisor for the residual, broadcast over its components. Must be finite
+        and nonzero. Defaults to ``None``, which uses each component's absolute
+        initial residual on the first solve, with a fallback of 1 for zero or
+        non-finite values. Later solves reuse the scales.
 
     Raises
     ------
     TypeError
         If `quantity` is not a `Node` or callable.
     ValueError
-        If `weight` is not finite, or is negative.
+        If `weight` is not finite or is negative, or `scale` is non-finite or zero.
 
     Notes
     -----
@@ -43,12 +49,19 @@ class Objective:
     quantity: Node | Callable
     weight: float = 1.0
     label: str | None = None
+    scale: ArrayLike | None = None
 
     def __post_init__(self):
         if not isinstance(self.quantity, Node) and not callable(self.quantity):
             raise TypeError("quantity must be a Node or callable.")
         if not math.isfinite(self.weight) or self.weight < 0:
             raise ValueError("weight must be finite and >= 0.")
+        if self.scale is not None:
+            scale = np.array(self.scale, copy=True)
+            if not np.all(np.isfinite(scale) & (scale != 0)):
+                raise ValueError("scale must be finite and nonzero.")
+            scale.setflags(write=False)
+            object.__setattr__(self, "scale", scale.item() if scale.ndim == 0 else scale)
 
 
 @dataclass(frozen=True)
@@ -60,8 +73,8 @@ class ObjectiveDescriptor:
     label: str | None
 
 
-def prepare_objectives(objectives, tracer, bindings):
-    """Trace and precompile residuals, retaining dynamic objective callables."""
+def trace_objectives(objectives, tracer, bindings):
+    """Trace residual expressions and retain callables that need numerical results."""
     from diffractix.simulation.result import ResultSymbolKey
 
     roots = []
@@ -90,7 +103,7 @@ def prepare_objectives(objectives, tracer, bindings):
         roots.append(expression)
         descriptors.append(ObjectiveDescriptor(position, objective.weight, objective.label))
 
-    return precompile(roots, bindings), tuple(descriptors), tuple(callables)
+    return roots, tuple(descriptors), tuple(callables)
 
 
 
@@ -105,4 +118,4 @@ def normalize_to_objective(value) -> Objective:
     result = objective.quantity()
     if not isinstance(result, Node):
         raise TypeError("A zero-argument objective callable must return a Node.")
-    return Objective(result, objective.weight, objective.label)
+    return Objective(result, objective.weight, objective.label, scale=objective.scale)

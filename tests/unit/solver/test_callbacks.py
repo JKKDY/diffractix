@@ -5,20 +5,20 @@ import pytest
 
 from diffractix import Constraint, GaussianBeam, Objective, Parameter, Ray, Solver, Space, System
 from diffractix.backend import jit, xp
-from diffractix.graph import optimize
 
 
 def build_callbacks(solver):
-    objective_program, objective_descriptors, callable_objectives = solver._finalize_objectives()
+    initial_values = solver.simulation.initial_values.values
+    objective_program, objective_descriptors, callable_objectives = solver._finalize_objectives(initial_values)
     constraint_program, constraint_descriptors, callable_constraints = solver._finalize_constraints()
     return solver._build_callbacks(
-        objective_program=optimize(objective_program),
+        objective_program=objective_program,
         objective_descriptors=objective_descriptors,
         callable_objectives=callable_objectives,
-        constraint_program=optimize(constraint_program),
+        constraint_program=constraint_program,
         constraint_descriptors=constraint_descriptors,
         callable_constraints=callable_constraints,
-        initial_values=solver.simulation.initial_values.values,
+        initial_values=initial_values,
         jit=False,
     )
 
@@ -28,7 +28,11 @@ def test_full_callbacks_match_analytical_values_and_derivatives(wrap_in_jit):
     """Eager callbacks are also traceable when wrapped in jit; Solver JIT is tested in test_cache."""
     position, angle = Parameter(0.4).variable(), Parameter(0.3).variable()
     solver = Solver(System(Space(d=1), source=Ray(x=position, theta=angle, n=1)))
-    solver.target(Objective(position ** 2, weight=3), Objective(lambda result: result.final.x - 1, weight=2), lambda result: 7)
+    solver.target(
+        Objective(position ** 2, weight=3, scale=1),
+        Objective(lambda result: result.final.x - 1, weight=2, scale=1),
+        Objective(lambda result: 7, scale=1),
+    )
     solver.require(Constraint(position * angle), Constraint(lambda result: result.final.vector), Constraint(position * angle))
     callbacks, graph_rows, callable_rows = build_callbacks(solver)
     assert graph_rows == (range(0, 1), range(1, 3), range(3, 4))
@@ -63,7 +67,7 @@ def test_all_result_symbol_kinds_and_lazy_result_sharing(monkeypatch):
     space = Space(d=1)
     simulation = System(space, source=Ray(x=position, theta=0.3, n=1)).build()
     solver = Solver(simulation)
-    solver.target(lambda result: result.initial.x + result.final.x)
+    solver.target(Objective(lambda result: result.initial.x + result.final.x, scale=1))
     solver.require(*(Constraint(function) for function in (
         lambda result: result.initial.x, lambda result: result.final.x,
         lambda result: result[space].before.x, lambda result: result[space].after.x,
@@ -91,7 +95,7 @@ def test_empty_constraints_have_correct_derivative_shapes():
     # Avoiding propagation for parameter-only models is tested in test_execution_regressions.
     parameter = Parameter(0.5).variable()
     solver = Solver(System(source=Ray(x=parameter, theta=0, n=1)))
-    solver.target(parameter - 1)
+    solver.target(Objective(parameter - 1, scale=1))
     callbacks, graph_rows, callable_rows = build_callbacks(solver)
     assert graph_rows == callable_rows == ()
     assert callbacks.objective(xp.array([2.])) == pytest.approx(1)
@@ -105,7 +109,7 @@ def test_gaussian_runtime_symbols_preserve_complex_propagation_derivatives():
     distance = Parameter(0.5).variable()
     wavelength = 1e-6
     solver = Solver(System(Space(d=distance), source=GaussianBeam(q=1j, wavelength=wavelength, n=1)))
-    solver.target(lambda result: result.final.w)
+    solver.target(Objective(lambda result: result.final.w, scale=1))
     solver.require(Constraint(lambda result: result.final.w ** 2))
     callbacks, _, _ = build_callbacks(solver)
     theta = xp.array([0.5])

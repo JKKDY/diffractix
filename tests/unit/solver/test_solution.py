@@ -121,9 +121,9 @@ def test_complete_evaluations_preserve_interleaved_order_and_vector_shapes():
             return xp.array([result.final.x, -result.final.x])
         return xp.zeros(2)
 
-    solver.target(Objective(dynamic, weight=3, label="dynamic"),
-                  Objective(p - 1, weight=2, label="parameter"),
-                  Objective(lambda result: result.final.x, label="runtime"))
+    solver.target(Objective(dynamic, weight=3, label="dynamic", scale=1),
+                  Objective(p - 1, weight=2, label="parameter", scale=1),
+                  Objective(lambda result: result.final.x, label="runtime", scale=1))
     solver.require(Constraint(dynamic, lower_bound=-1, upper_bound=1, label="vector"),
                    Constraint(p ** 2, upper_bound=3, label="square"))
     solution, _ = make_solution(solver=solver)

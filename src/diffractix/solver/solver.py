@@ -16,6 +16,7 @@ from diffractix.backend import _get_backend, _solver_callback_compiler, _Tracing
 from diffractix.graph import (
     Node,
     Program,
+    precompile,
     remap_parameters,
     remap_runtime_symbols,
     fuse,
@@ -27,7 +28,7 @@ from diffractix.simulation.simulation import InitialValues
 from diffractix.simulation.result import SimulationResultTracer, resolve_symbol
 from diffractix.system import System
 from .solution import DEFAULT_FEASIBILITY_TOLERANCE, Solution
-from .objective import Objective, normalize_to_objective, prepare_objectives
+from .objective import Objective, normalize_to_objective, trace_objectives
 from .constraint import (
     Constraint,
     label_constraints,
@@ -187,8 +188,8 @@ class Solver:
         Parameters
         ----------
         *objectives : Node, Objective or callable
-            Residuals to minimize, each contributing ``weight * sum(residual**2)`` to
-            the total cost. A graph expression, a zero-argument callable returning
+            Residuals to minimize. Each contributes ``weight * sum((residual / scale)**2)``
+            to the total cost, using the scale rules of `Objective`. A graph expression, a zero-argument callable returning
             one, or a callable accepting the result (traceable, or deferred if it
             branches on result values); a plain callable is wrapped in an
             `Objective` with the given `weight` and `label`. Combining these with
@@ -199,9 +200,11 @@ class Solver:
         target : float or array_like, optional
             Target value for `value`; must be finite. Required together with `value`.
         scale : float or array_like, optional
-            Scale for the residual ``(value - target) / scale``. Defaults to
-            ``abs(target)`` where nonzero and to 1 where `target` is zero; give it
-            explicitly for a zero target. Must be finite and nonzero.
+            Divisor for the residual ``value - target``. Must be finite and
+            nonzero. Defaults to ``None``, which infers each component's scale
+            from its absolute residual at the start of the first solve, with a
+            fallback of 1 for zero or non-finite values. Later solves reuse the
+            scales.
         weight : float, optional
             Multiplies the squared residual in the total cost; applies to `value` or
             to a single objective in `*objectives`. Defaults to 1.
@@ -246,22 +249,17 @@ class Solver:
             if not isinstance(target, Node) and not np.all(np.isfinite(target)):
                 raise ValueError("target must be finite.")
 
-            if scale is None:
-                magnitude = np.abs(target)
-                scale = np.where(magnitude == 0, 1.0, magnitude)
-                scale = float(scale) if scale.ndim == 0 else scale
-            elif not np.all(np.isfinite(scale) & (np.asarray(scale) != 0)):
-                # An infinite scale would silently remove the objective.
-                raise ValueError("scale must be finite and nonzero.")
+            if not isinstance(target, Node):
+                target = np.array(target, copy=True)
+            residual = value - target if isinstance(value, Node) else lambda ctx: value(ctx) - target
+            self._objectives.append(Objective(
+                residual, 1.0 if weight is None else weight, label, scale=scale,
+            ))
+            return self
 
-            residual = (
-                (value - target) / scale if isinstance(value, Node)
-                else lambda ctx: (value(ctx) - target) / scale
-            )
-            objectives = (Objective(residual, 1.0 if weight is None else weight, label),)
-        elif target is not None or scale is not None:
+        if target is not None or scale is not None:
             raise ValueError("target and scale require value.")
-        elif label is not None or weight is not None:
+        if label is not None or weight is not None:
             if len(objectives) != 1 or isinstance(objectives[0], Objective):
                 raise ValueError("label and weight require a single residual Node or callable.")
             objectives = (Objective(objectives[0], 1.0 if weight is None else weight, label),)
@@ -415,7 +413,7 @@ class Solver:
             proximal = proximal.values
         if not isinstance(jit, (bool, np.bool_)):
             raise TypeError("jit must be a bool.")
-        if not all(isinstance(item, Objective) for item in self._objectives):
+        if not all(isinstance(entry, Objective) for entry in self._objectives):
             raise TypeError("Solver objectives must contain only Objective instances.")
         if not all(isinstance(item, Constraint) for item in self._constraints):
             raise TypeError("Solver constraints must contain only Constraint instances.")
@@ -570,29 +568,84 @@ class Solver:
             for position, constraint in callable_solver_constraints
         )
 
-        constraint_program = fuse(system_constraint_program, solver_constraint_program)
+        constraint_program = optimize(fuse(system_constraint_program, solver_constraint_program))
         constraint_descriptors = (*system_constraint_descriptors, *solver_constraint_descriptors)
         callable_constraints = (*callable_system_constraints, *callable_solver_constraints)
 
         return constraint_program, constraint_descriptors, callable_constraints
 
 
-    def _finalize_objectives(self):
-        """Trace objectives and align their program with the `Simulation`'s theta."""
+    def _finalize_objectives(self, initial_values):
+        """Trace and scale objectives in the `Simulation`'s theta order."""
+        if self._cache is not None:
+            return (
+                self._cache.objective_program,
+                self._cache.objective_descriptors,
+                self._cache.callable_objectives,
+            )
+
         tracer = SimulationResultTracer(self.simulation.element_data, self.simulation._optical_inputs[0].initial_state)
-        program, descriptors, callables = prepare_objectives(
-            self._objectives, tracer=tracer, bindings=self.simulation.bindings,
+        bindings = self.simulation.bindings
+        parameter_indices = self.simulation._optics_program.parameter_indices
+        roots, objective_descriptors, callable_objectives = trace_objectives(
+            self._objectives, tracer=tracer, bindings=bindings,
         )
-        program = remap_parameters(program, self.simulation._optics_program.parameter_indices)
-        return program, descriptors, callables
+
+        scales = [entry.scale for entry in self._objectives]
+        infer = {position for position, scale in enumerate(scales) if scale is None}
+        if infer:
+            graph_samples = [
+                (entry.position, root)
+                for entry, root in zip(objective_descriptors, roots, strict=True)
+                if entry.position in infer
+            ]
+            callable_samples = [
+                (position, entry) for position, entry in callable_objectives if position in infer
+            ]
+            sample_program = None
+            if graph_samples:
+                sample_program = precompile([root for _, root in graph_samples], bindings)
+                sample_program = remap_parameters(sample_program, parameter_indices)
+
+            needs_result = callable_samples or (sample_program and sample_program.runtime_symbols)
+            result = self.simulation.run(initial_values) if needs_result else None
+            residuals = {}
+            if sample_program is not None:
+                sample_bindings = {key: resolve_symbol(key, result) for key in sample_program.runtime_symbols}
+                values = sample_program.evaluate(initial_values, sample_bindings)
+                residuals = {position: value for (position, _), value in zip(graph_samples, values, strict=True)}
+            if callable_samples:
+                view = result.view()
+                for position, entry in callable_samples:
+                    residual = entry.quantity(view)
+                    if isinstance(residual, Node):
+                        raise TypeError(
+                            "Deferred solver callables must return numerical scalars or arrays. "
+                            "Received a symbolic Node."
+                        )
+                    residuals[position] = residual
+
+            for position, residual in residuals.items():
+                magnitude = np.abs(residual)
+                scale = np.where(np.isfinite(magnitude) & (magnitude != 0), magnitude, 1.0)
+                scales[position] = scale.item() if scale.ndim == 0 else scale
+
+        # Apply scales before compiling the final residuals.
+        for index, entry in enumerate(objective_descriptors):
+            roots[index] = roots[index] / scales[entry.position]
+
+        scaled_callables = []
+        for position, entry in callable_objectives:
+            residual = lambda ctx, quantity=entry.quantity, scale=scales[position]: quantity(ctx) / scale
+            scaled_callables.append((position, Objective(residual, entry.weight, entry.label)))
+
+        objective_program = remap_parameters(precompile(roots, bindings), parameter_indices)
+        return optimize(objective_program), objective_descriptors, tuple(scaled_callables)
 
 
     def _build_cache(self, jit, initial_values):
         constraint_program, constraint_descriptors, callable_constraints = self._finalize_constraints()
-        constraint_program = optimize(constraint_program)
-
-        objective_program, objective_descriptors, callable_objectives = self._finalize_objectives()
-        objective_program = optimize(objective_program)
+        objective_program, objective_descriptors, callable_objectives = self._finalize_objectives(initial_values)
 
         callbacks, graph_constraint_rows, callable_constraint_rows = self._build_callbacks(
             objective_program=objective_program,
@@ -755,6 +808,7 @@ class Solver:
 
 
     def _update_reduction(self, cache, parameter_lower, parameter_upper, *, declared_bounds, mode):
+        """update constraint redundancy reductions based on new parameter bounds"""
         declared_lower, declared_upper = declared_bounds
         if mode == "declared" and (
             np.any(parameter_lower < declared_lower) or np.any(parameter_upper > declared_upper)

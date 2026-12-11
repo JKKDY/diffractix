@@ -3,7 +3,7 @@
 import math
 import numpy as np
 import pytest
-from diffractix.graph import Literal, Parameter
+from diffractix.graph import Literal, Node, Parameter
 from diffractix.solver.objective import Objective
 from diffractix.solver.constraint import Constraint, normalize_to_constraint
 from diffractix import Ray, Solver, System
@@ -208,26 +208,26 @@ def test_callable_objects_and_bound_methods_normalize_like_functions():
 def test_value_matching_and_residual_shorthand_match_explicit_objective_derivatives():
     from diffractix.backend import xp
     from tests.helpers.backend import capture_problem
-    p = Parameter(0.5).variable()
+    p = Parameter(2.0).variable()
     simulation = System(source=Ray(x=p, theta=0, n=1)).build()
     solvers = [Solver(simulation) for _ in range(4)]
-    solvers[0].target(value=lambda result: result.final.x ** 2, target=0, scale=2, label="match")
+    solvers[0].target(value=lambda result: result.final.x ** 2, target=0, scale=4, label="match")
     solvers[1].target(lambda result: result.final.x ** 2 / 2, label="match")
-    solvers[2].target(Objective(lambda result: result.final.x ** 2 / 2, label="match"))
-    solvers[3].target(value=p ** 2, target=0, scale=2, label="match")   # a graph expression of the Parameter
+    solvers[2].target(Objective(lambda result: result.final.x ** 2, label="match", scale=4))
+    solvers[3].target(value=p ** 2, target=0, scale=4, label="match")
     for solver in solvers:
         problem = capture_problem(solver)
         theta = xp.array([2.])
-        assert problem.objective(theta) == pytest.approx(4)
-        np.testing.assert_allclose(problem.gradient(theta), [8])
-        np.testing.assert_allclose(problem.objective_hessian(theta), [[12]])
+        assert problem.objective(theta) == pytest.approx(1)
+        np.testing.assert_allclose(problem.gradient(theta), [2])
+        np.testing.assert_allclose(problem.objective_hessian(theta), [[3]])
         assert solver._cache.objective_descriptors[0].label == "match"
 
 
 def test_weight_scales_the_cost_of_value_matching_and_single_residual_shorthand():
     from diffractix.backend import xp
     from tests.helpers.backend import capture_problem
-    p = Parameter(0.5).variable()
+    p = Parameter(2.0).variable()
     simulation = System(source=Ray(x=p, theta=0, n=1)).build()
     solvers = [Solver(simulation) for _ in range(4)]
     solvers[0].target(value=p, target=1.0, scale=1.0, weight=3, label="match")
@@ -241,7 +241,8 @@ def test_weight_scales_the_cost_of_value_matching_and_single_residual_shorthand(
         np.testing.assert_allclose(problem.gradient(theta), [12])
     assert solvers[0]._cache.objective_descriptors[0].weight == 3
     default = Solver(simulation).target(value=p, target=1.0)
-    assert default._objectives[0].weight == 1.0
+    capture_problem(default)
+    assert default._cache.objective_descriptors[0].weight == 1.0
 
 
 def test_require_validation_is_atomic_and_chaining_preserves_entries():
@@ -267,6 +268,8 @@ def test_entry_constructor_requires_graph_or_callable(constructor, invalid):
 ])
 def test_value_matching_rejects_any_zero_or_nonfinite_scale_entry_without_adding_objective(scale):
     solver = make_solver()
+    with pytest.raises(ValueError, match="scale must be finite and nonzero"):
+        Objective(lambda sim: sim.final.x, scale=scale)
     with pytest.raises(ValueError, match="scale must be finite and nonzero"):
         solver.target(value=lambda sim: sim.final.x, target=np.array([1., 2.]), scale=scale)
     assert solver._objectives == []
@@ -300,11 +303,11 @@ def objective_at(solver, theta):
     pytest.param(lambda p: (lambda sim: sim.final.x), id="callable"),
 ])
 @pytest.mark.parametrize("target, at, residual", [
-    (2.0, 3.0, 0.5),    # relative to |target|
-    (-4.0, -2.0, 0.5),  # the sign of the target does not matter
-    (0.0, 3.0, 3.0),    # a zero target keeps unit scale
+    (2.0, 3.0, 1.0 / 1.5),
+    (-4.0, -2.0, 2.0 / 4.5),
+    (0.0, 3.0, 6.0),
 ])
-def test_value_matching_scale_defaults_to_the_target_magnitude_or_one(make_value, target, at, residual):
+def test_value_matching_scale_defaults_to_the_starting_miss(make_value, target, at, residual):
     p = Parameter(0.5).variable()
     solver = Solver(System(source=Ray(x=p, theta=0, n=1)))
     solver.target(value=make_value(p), target=target)
@@ -314,11 +317,42 @@ def test_value_matching_scale_defaults_to_the_target_magnitude_or_one(make_value
 def test_default_scale_is_elementwise_for_array_targets_and_explicit_scale_wins():
     p = Parameter(0.5).variable()
     solver = Solver(System(source=Ray(x=p, theta=0, n=1)))
-    solver.target(value=p * np.array([1., 1.]), target=np.array([2., 0.]))
-    assert objective_at(solver, 3.0) == pytest.approx(0.5 ** 2 + 3.0 ** 2)
+    target = np.array([2., 0., 0.5])
+    solver.target(value=p * np.ones(3), target=target)
+    target[:] = 1.0
+    assert objective_at(solver, 3.0) == pytest.approx((1.0 / 1.5) ** 2 + 6.0 ** 2 + 2.5 ** 2)
+
     explicit = Solver(System(source=Ray(x=p, theta=0, n=1)))
-    explicit.target(value=p, target=2.0, scale=4.0)
-    assert objective_at(explicit, 3.0) == pytest.approx((1 / 4) ** 2)
+    scale = np.array([4.0, 2.0])
+    explicit.target(Objective(lambda: p - np.array([2., 0.]), scale=scale))
+    scale[:] = 1.0
+    assert objective_at(explicit, 3.0) == pytest.approx((1.0 / 4) ** 2 + (3.0 / 2) ** 2)
+
+
+@pytest.mark.parametrize("start, expected", [(0.0, 3.0), (2.0, 1.5)])
+def test_zero_target_scale_uses_first_start_even_if_jit_changes(start, expected):
+    from tests.helpers.backend import capture_problem
+
+    p = Parameter(0.5).variable()
+    solver = Solver(System(source=Ray(x=p, theta=0, n=1)))
+    traces = []
+
+    def value(result):
+        height = result.final.x
+        if isinstance(height, Node):
+            traces.append(height)
+        return height
+
+    solver.target(value=value, target=0)
+
+    first = capture_problem(solver, x0=[start], jit=False)
+    assert len(traces) == 1
+    objective_program = solver._cache.objective_program
+    retry = capture_problem(solver, x0=[1.0], jit=True)
+    assert len(traces) == 1
+    assert solver._cache.objective_program is objective_program
+    for problem in (first, retry):
+        assert float(problem.objective(np.array([3.]))) == pytest.approx(expected ** 2)
 
 
 def test_require_label_names_a_single_comparison():

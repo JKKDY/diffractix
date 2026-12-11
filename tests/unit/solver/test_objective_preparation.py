@@ -5,13 +5,18 @@ import pytest
 
 from diffractix import Parameter, Ray, Solver, System
 from diffractix.backend import grad, xp
-from diffractix.graph import Symbol, optimize, remap_parameters
+from diffractix.graph import Symbol, optimize, precompile, remap_parameters
 from diffractix.simulation.result import ResultSymbolKey, ResultSymbolKind, SimulationResultTracer
-from diffractix.solver.objective import Objective, prepare_objectives
+from diffractix.solver.objective import Objective, trace_objectives
 
 
 def make_tracer():
     return SimulationResultTracer((), Ray(x=0, theta=0, n=1).numeric())
+
+
+def prepare_objectives(objectives, tracer, bindings):
+    roots, descriptors, callables = trace_objectives(objectives, tracer, bindings)
+    return precompile(roots, bindings), descriptors, callables
 
 
 def test_direct_and_traced_residuals_keep_weights_bindings_and_canonical_indices():
@@ -100,7 +105,7 @@ def test_solve_optimizes_full_constraints_and_prepares_objectives(monkeypatch):
     capture_problem(solver)
     assert len(optimized) == 2
     assert optimized[0].evaluate([0.5]) == (0.5, 0.5)
-    assert optimized[1].evaluate([0.5]) == (0.25,)
+    assert optimized[1].evaluate([0.5]) == (1.0,)
 
 
 def test_solver_objectives_cannot_introduce_external_variable_parameters():

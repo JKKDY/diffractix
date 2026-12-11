@@ -73,14 +73,13 @@ initial = simulation.run()
 solver = Solver(simulation)
 sim = simulation.symbolic  # the result as expressions, for objectives and constraints
 
-# Match the target fiber's mode: same radius (a relative error, since the default scale
-# of a target is its own size), and the waist on the fiber face within one Rayleigh range.
-solver.target(value=sim[target].after.w, target=target_mode.w, label="Mode radius")
+# Scale the radius error by the target radius and the waist offset by a Rayleigh range.
+solver.target(value=sim[target].after.w, target=target_mode.w, scale=target_mode.w, label="Mode radius")
 solver.target(value=sim[target].after.z0, target=0.0, scale=target_mode.z_r, label="Waist position")
 # A soft preference: penalize only the length beyond 25 mm (hard limit 30 mm), per millimetre.
 solver.target(
-    ((package_length - PREFERRED_PACKAGE_LENGTH) / mm).maximum(0.0),
-    label="Package length over 25 mm",
+    value=(package_length - PREFERRED_PACKAGE_LENGTH).maximum(0.0),
+    target=0.0, scale=mm, label="Package length over 25 mm",
 )
 
 # Only the lenses change the divergence, so checking after each lens covers the

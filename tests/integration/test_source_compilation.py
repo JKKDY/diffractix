@@ -82,8 +82,8 @@ def test_complex_source_parameter_runs_and_solves_in_real_coordinates():
 
     np.testing.assert_allclose(jit(jacobian(final_parts))(guess.values), np.eye(2))
     solver = Solver(simulation)
-    solver.target(value=simulation.symbolic.final.q.real, target=0.05)
-    solver.target(value=simulation.symbolic.final.q.imag, target=0.06)
+    solver.target(value=simulation.symbolic.final.q.real, target=0.05, scale=0.05)
+    solver.target(value=simulation.symbolic.final.q.imag, target=0.06, scale=0.06)
     solution = solver.solve(x0=guess)
     assert solution.success and solution.feasible, solution.message
     assert solution.value(source.q) == pytest.approx(0.02 + 0.06j, abs=1e-7)

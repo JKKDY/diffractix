@@ -59,11 +59,11 @@ target_divergence = input_beam.divergence_angle / EXPANSION
 solver = Solver(simulation)
 sim = simulation.symbolic  # the result as expressions, for objectives and constraints
 
-# Matching the radius alone would not make the expanded beam collimated. The default
-# scale of a target is its own size, so both are relative errors.
-solver.target(value=sim[output].after.w, target=target_radius, label="Output beam radius")
+# Match both radius and divergence. Scale each error by its target size.
+solver.target(value=sim[output].after.w, target=target_radius, scale=target_radius,
+              label="Output beam radius")
 solver.target(value=sim[output].after.divergence_angle, target=target_divergence,
-              label="Output divergence")
+              scale=target_divergence, label="Output divergence")
 
 for lens in (lens1, lens2):
     solver.require(sim[lens].after.w <= LENS_DIAMETERS[lens.label] / 4,

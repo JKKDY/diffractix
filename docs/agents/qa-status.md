@@ -91,14 +91,13 @@ been approved or implemented as a new contract.
 
 ## Objective, plotting and RayBundle details
 
-Value matching residual is exactly (value-target)/scale, where value is a graph
-expression or a callable. Cost sums weight * sum(square(residual)) across
-objectives. Scale defaults to abs(target) for a nonzero target and to one for a
-zero target (elementwise for array targets); target zero is valid. Numerical array targets and
-scales are supported through broadcasting; any zero scale entry is rejected
-when target() is called. Incompatible shapes raise the numerical broadcasting
-error during evaluation. The matching shorthand has no weight keyword;
-use an explicit Objective to set a nondefault weight.
+Value matching stores the raw residual `value - target` for a graph expression
+or callable. Cost sums `weight * sum((residual / scale)**2)` across objectives.
+Omitted scales use each component's absolute residual at the first starting point,
+with a fallback of 1 for zero or non-finite components. Array targets and explicit
+scales support broadcasting. Zero and non-finite explicit scales raise during
+objective declaration. Incompatible shapes raise during evaluation. Set a weight
+on `Objective` or with the value-matching shorthand.
 
 Public plotting: result.plot(...) and diffractix.plotting.plot(result,...), both
 returning (figure, axes). Neither calls show() or save. Concrete Ray, RayBundle

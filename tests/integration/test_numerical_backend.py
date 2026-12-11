@@ -4,7 +4,7 @@ import pytest
 
 from diffractix import GaussianBeam, Parameter, Solver, Space, System
 from diffractix.backend import grad, hessian, jacobian, jit, xp
-from diffractix.solver import Constraint
+from diffractix.solver import Constraint, Objective
 from diffractix.solver import solver as solver_module
 
 
@@ -13,7 +13,7 @@ def test_whole_solver_callbacks_jit_and_nested_derivatives(monkeypatch):
     space = Space(d=distance)
     simulation = System(space, source=GaussianBeam.from_waist(0.0005, 1.064e-6)).build()
     solver = Solver(simulation)
-    solver.target(lambda sim: sim[space].after.w * 1000)
+    solver.target(Objective(lambda sim: sim[space].after.w * 1000, scale=1))
     solver.require(Constraint(lambda sim: sim[space].after.w * 1000,
                               lower_bound=0.1, upper_bound=2.0))
     captured = {}

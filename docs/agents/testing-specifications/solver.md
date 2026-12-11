@@ -28,18 +28,19 @@ used only when needed (e.g. JAX tracing tests); avoid gratuitous subprocesses.
 
 ## Objective and callable normalization (objective.py, utils.py)
 
-Objective(quantity, weight=1, label=None) represents residuals, not a separately
-defined objective cost. Evaluate is Node or callable; weight must be finite and
-nonnegative (zero is valid). Cost is weight * sum(square(residual)), summed across
-objectives. Test scalar/vector and empty residuals with analytical expectations.
+`Objective(quantity, weight=1, label=None, scale=None)` stores a raw residual
+as a Node or callable. Weight must be finite and nonnegative. Cost is
+`weight * sum((residual / scale)**2)` per objective. Omitted scales are inferred
+per component from the first solve's starting residual. Test scalar, vector,
+and empty residuals with analytical expectations.
 normalize_to_objective accepts Nodes, Objective, one-argument callables, and
 zero-argument callables returning Nodes. callable_arity accepts an unambiguous
 zero or one argument signature; reject signatures accepting both or neither.
 Test bound methods, callable objects and keyword-required arguments where useful.
-prepare_objectives traces once using SimulationResultTracer, precompiles roots
-and preserves labels, weights and original positions. Bindings resolve aliases;
-fixed values are captured by compilation. Only SymbolicControlFlowError triggers
-fallback, not unrelated user exceptions. Deferred Python callables retain normal
+`trace_objectives` traces once using SimulationResultTracer and preserves
+labels, weights and original positions. Finalization applies scales before
+compilation. Bindings resolve aliases, and compilation captures fixed values.
+SymbolicControlFlowError and TypeError trigger callable fallback. Deferred Python callables retain normal
 closure semantics. Unresolved non-result Symbols fail; runtime result Symbols
 remain program inputs. Current source retains array-returning trace results as
 callables: record this observation rather than demand automatic array tracing.
@@ -129,7 +130,7 @@ Real IPOPT/NLopt smoke tests are conditional integration, not required unit deps
 Solver accepts exactly one System or Simulation. Builds System once; readable
 simulation cannot be replaced. target/require chain and normalize before storing.
 target supports residual Node/callable/Objective and value=Node-or-callable,target=...,
-scale (default abs(target) for a nonzero target, else 1),label forms; target=0 valid;
+scale, and label forms. An omitted scale uses the initial residual per component.
 scale=0 and ambiguous combinations fail. require(*constraints, label=None) names a
 single comparison (label with several constraints or a Constraint fails).
 Simulation.symbolic returns the result tracer: its expressions are valid Node

@@ -67,7 +67,7 @@ Spot radius: 750.1 um
 ```python
 sim = simulation.symbolic
 solver = Solver(simulation)
-solver.target(value=sim[workpiece].after.w, target=30 * um)
+solver.target(value=sim[workpiece].after.w, target=30 * um, scale=30 * um)
 solver.target(value=sim[workpiece].after.z0, target=0.0, scale=1 * mm)
 solution = solver.solve()
 

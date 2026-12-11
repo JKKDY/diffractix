@@ -29,22 +29,25 @@ solver = Solver(simulation)
 An objective is a quantity to bring close to a target. `target` adds one:
 
 ```python
-solver.target(value=sim[workpiece].after.w, target=30 * um, label="Spot radius")
+solver.target(value=sim[workpiece].after.w, target=30 * um, scale=30 * um, label="Spot radius")
 solver.target(value=sim[workpiece].after.z0, target=0.0, scale=1 * mm, label="Focus position")
 ```
 
-Each objective contributes the squared residual `((value - target) / scale)**2`,
-multiplied by its `weight` (default 1), to the cost that the optimizer minimizes.
+Each objective contributes `weight * sum((residual / scale)**2)` to the cost
+that the optimizer minimizes. The residual here is `value - target`, and the
+weight defaults to 1.
 
-The `scale` sets what counts as a large error. It defaults to the size of the target,
-so the first objective above measures a relative error. A target of zero has no size,
-so give it a scale explicitly: here, an error of 1 mm in the focus position costs as
-much as a spot radius that is off by 100 %. Choose scales so that the residuals you care
-about are of order one; the weights then express how important each objective is.
+When you omit `scale`, the solver uses the absolute residual at the first solve's
+starting point. For an array, it does this separately for each component. A zero
+or non-finite initial residual gives a scale of 1 for that component. Later
+solves reuse the same scales.
 
-`target(residual)` without `value` minimizes the square of an expression directly. An
-`Objective` holds a residual with a weight and a label, and can be passed to `target`
-as well.
+Set a scale explicitly when you know what error should count as large. Here,
+a 1 mm focus error costs as much as a 30 µm spot-radius error. An explicit scalar
+scale applies to every component. An array can give each component its own scale.
+
+Use `target(residual)` to supply the residual directly. For a residual with a
+specified scale, weight, or label, pass an `Objective` to `target`.
 
 ## Constraints
 

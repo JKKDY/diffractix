@@ -1,7 +1,7 @@
 """Small optical inverse designs with independent analytical optima."""
 import numpy as np
 import pytest
-from diffractix import Constraint, GaussianBeam, Interface, Parameter, Plane, Ray, RayBundle, Slab, Solver, Space, System, ThinLens
+from diffractix import Constraint, GaussianBeam, Interface, Objective, Parameter, Plane, Ray, RayBundle, Slab, Solver, Space, System, ThinLens
 
 
 @pytest.mark.parametrize("use_jit", [False, True])
@@ -61,7 +61,7 @@ def test_independent_indices_remain_continuous_during_optimization():
     incoming = Parameter(1.2).variable(bounds=(1, 2))
     interface = Interface(n1=incoming, n2=1)
     solver = Solver(System(interface, source=Ray(x=0, theta=0.01, n=upstream)))
-    solver.target(upstream - 1.6, incoming - 1.1)
+    solver.target(Objective(upstream - 1.6, scale=1), Objective(incoming - 1.1, scale=1))
     solution = solver.solve(optimizer="scipy", options={"ftol": 1e-12})
     assert solution.success and solution.feasible
     assert solution.value(upstream) == pytest.approx(1.35, abs=1e-6)
@@ -107,7 +107,7 @@ def test_coupled_optical_gaps_keep_mechanical_clearance_at_small_scale():
     output = Space(d=0.025 - first - middle)
     solver = Solver(System(Space(d=first), Space(d=middle), output,
                            source=Ray(x=0, theta=0.01, n=1)))
-    solver.target((first - 0.01) / 0.01, (middle - 0.014) / 0.01)
+    solver.target(Objective(first - 0.01, scale=0.01), Objective(middle - 0.014, scale=0.01))
     solver.require(Constraint(output.d, lower_bound=0.004, label="output clearance"))
     solution = solver.solve(optimizer="scipy", options={"ftol": 1e-12})
     assert solution.success and solution.feasible
@@ -137,8 +137,11 @@ def test_ray_bundle_array_residual_recovers_analytical_focus(use_jit):
     np.testing.assert_allclose(final.x, np.zeros(3), atol=1e-9)
     objective, = solution.objectives
     assert objective.value.shape == (3,)
-    np.testing.assert_allclose(objective.value, final.x/radius, atol=1e-12)
-    assert objective.cost == pytest.approx(np.sum((positions/radius*(1-length/f))**2), abs=1e-14)
+    initial_magnitude = np.abs(positions / radius * (1 - length / 0.15))
+    scales = np.where(initial_magnitude == 0, 1, initial_magnitude)
+    expected = final.x / radius / scales
+    np.testing.assert_allclose(objective.value, expected, atol=1e-12)
+    assert objective.cost == pytest.approx(np.sum(expected**2), abs=1e-14)
     assert solution.cost == pytest.approx(objective.cost, abs=1e-14)
 
 
@@ -205,13 +208,13 @@ def test_symbolic_result_expressions_define_objectives_and_labelled_inequalities
     assert [entry.label for entry in solution.objectives] == ["waist at the end"]
 
 
-def test_value_expression_with_default_scale_is_a_relative_preference():
+def test_value_expression_with_default_scale_uses_the_initial_error():
     thickness = Parameter(0.01).variable(bounds=(0.001, 0.05))
     solver = Solver(System(source=Ray(x=thickness, theta=0, n=1)))
     solver.target(value=thickness, target=0.02, label="preferred thickness")
     solution = solver.solve(optimizer="scipy", options={"ftol": 1e-14})
     assert solution.value(thickness) == pytest.approx(0.02, abs=1e-7)
-    assert solution.objectives[0].value == pytest.approx((solution.x[0] - 0.02) / 0.02, abs=1e-12)
+    assert solution.objectives[0].value == pytest.approx((solution.x[0] - 0.02) / 0.01, abs=1e-12)
 
 
 def test_a_limit_on_every_stage_of_the_system_is_one_loop_over_symbolic_stages():

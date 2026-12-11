@@ -49,10 +49,10 @@ initial = simulation.run()
 solver = Solver(simulation)
 sim = simulation.symbolic  # the result as expressions, for objectives and constraints
 
-# The spot must have the target radius (a relative error, since the default scale of a
-# target is its own size), and the waist must sit on the workpiece, within one
-# Rayleigh range of scale.
-solver.target(value=sim[workpiece].after.w, target=target_focus.w, label="Spot radius at workpiece")
+# Measure the spot error relative to the target radius and the waist offset
+# in Rayleigh ranges.
+solver.target(value=sim[workpiece].after.w, target=target_focus.w, scale=target_focus.w,
+              label="Spot radius at workpiece")
 solver.target(value=sim[workpiece].after.z0, target=0.0, scale=target_focus.z_r,
               label="Waist position at workpiece")
 

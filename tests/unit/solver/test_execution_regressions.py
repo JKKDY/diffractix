@@ -17,7 +17,7 @@ def make_solver(parameter):
 def test_runtime_symbols_and_cache_metadata_work_through_normal_preparation(use_jit):
     parameter = Parameter(0.5).variable()
     solver = make_solver(parameter)
-    solver.target(Objective(lambda result: result.final.x - 1, label="target"))
+    solver.target(Objective(lambda result: result.final.x - 1, label="target", scale=1))
     problem = capture_problem(solver, jit=use_jit, x_lower=[-3], x_upper=[3])
     cache = solver._cache
     assert cache.objective_descriptors[0].label == "target"
@@ -59,7 +59,7 @@ def test_dynamic_numeric_branches_work_with_eager_execution():
             return result.final.x ** 2
         return -result.final.x
 
-    solver.target(Objective(residual, weight=3))
+    solver.target(Objective(residual, weight=3, scale=1))
     solver.require(Constraint(constraint, upper_bound=10))
     if current_backend() == "casadi":
         with pytest.raises(TypeError, match="Cannot branch in Python.*xp.where"):
@@ -131,10 +131,10 @@ def test_requesting_jit_wraps_every_callback_even_with_deferred_callables(dynami
         return xp.where(x > 0, x ** 2, 5.)
 
     if dynamic_kind == "objective":
-        solver.target(dynamic)
+        solver.target(Objective(dynamic, scale=1))
         solver.require(Constraint(lambda result: result.final.x, upper_bound=10))
     else:
-        solver.target(lambda result: result.final.x - 1)
+        solver.target(Objective(lambda result: result.final.x - 1, scale=1))
         solver.require(Constraint(dynamic, upper_bound=10))
     wrapped = []
 
@@ -183,7 +183,7 @@ def test_deferred_nodes_are_rejected_when_a_later_evaluation_selects_the_branch(
 def test_traceable_callables_still_compile_nodes_and_runtime_quantities():
     parameter = Parameter(0.5).variable()
     solver = make_solver(parameter)
-    solver.target(lambda result: parameter ** 2 + result.final.x)
+    solver.target(Objective(lambda result: parameter ** 2 + result.final.x, scale=1))
     solver.require(Constraint(lambda result: 2 * parameter + result.final.x, upper_bound=10))
     problem = capture_problem(solver, jit=True)
     assert solver._cache.callable_objectives == solver._cache.callable_constraints == ()
@@ -279,7 +279,7 @@ def test_constraint_output_shapes_remain_fixed(initial_shape, later_shape):
 def test_validation_wrappers_preserve_differentiation(use_jit):
     parameter = Parameter(0.5).variable()
     solver = make_solver(parameter)
-    solver.target(lambda result: result.final.x ** 2)
+    solver.target(Objective(lambda result: result.final.x ** 2, scale=1))
     solver.require(Constraint(lambda result: result.final.x ** 2))
     cache = solver._build_cache(use_jit, solver.simulation.initial_values.values)
     theta = xp.array([2.])
@@ -292,7 +292,7 @@ def test_validation_wrappers_preserve_differentiation(use_jit):
 def test_parameter_only_callbacks_do_not_run_simulation(use_jit, monkeypatch):
     parameter = Parameter(0.5).variable()
     solver = make_solver(parameter)
-    solver.target(parameter ** 2)
+    solver.target(Objective(parameter ** 2, scale=1))
     solver.require(Constraint(parameter ** 2, upper_bound=10))
 
     def unexpected_run(*args):
@@ -320,7 +320,7 @@ def test_deferred_callables_share_one_result_view(kind):
         return 0.
 
     if kind == "objective":
-        solver.target(residual, residual)
+        solver.target(Objective(residual, scale=1), Objective(residual, scale=1))
     else:
         solver.require(Constraint(residual), Constraint(residual))
     cache = solver._build_cache(False, solver.simulation.initial_values.values)

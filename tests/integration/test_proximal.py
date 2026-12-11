@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from diffractix import Parameter, Ray, Solver, System
+from diffractix import Objective, Parameter, Ray, Solver, System
 from diffractix.backend import current_backend, xp
 
 
@@ -55,7 +55,7 @@ def test_proximal_does_not_move_the_unique_feasible_point_or_count_a_pin(optimiz
 
 def test_proximal_weight_changes_the_soft_optimum_and_costs_are_separate(optimizer):
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(a - 1.5)
+    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
     disabled = solver.solve(optimizer=optimizer)
     near = solver.solve(optimizer=optimizer, proximal=[0.5], proximal_weight=1)
 
@@ -106,7 +106,7 @@ def test_casadi_reuses_the_nlp_with_new_proximal_references_and_weights(monkeypa
     compile_nlp = Mock(wraps=casadi._compile_nlp)
     monkeypatch.setattr(casadi, "_compile_nlp", compile_nlp)
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(a - 1.5)
+    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
 
     plain = solver.solve(optimizer="casadi")
     first = solver.solve(optimizer="casadi", proximal=[0.5])
