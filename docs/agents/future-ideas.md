@@ -707,7 +707,25 @@ rather than patching them.
 Cost to watch: inspecting the caller's frame on every construction. It should be
 cheap (one frame lookup) and must not change behaviour or results.
 
-## 32. Assumptions Studio should not make
+## 32. Resumable solvers and cooperative yielding
+
+Run numerical solvers incrementally, yielding after a chosen iteration count, a
+cooperative time budget, or another numerically meaningful checkpoint. Preserve
+the solver state between chunks, including parameter values, Jacobians, damping
+coefficients and convergence history where applicable. Callers can inspect
+intermediate results, resume, interrupt or cancel the solve.
+
+Yielding control and publishing intermediate results are separate operations, so
+callers need not generate or serialize results at every checkpoint. Keep the
+blocking `solve()` API, implemented if useful by driving the resumable solver
+until completion. Time budgets are cooperative: one numerical operation may run
+past the requested budget because it cannot be interrupted.
+
+This supports adaptive scheduling, progressive optimization, responsive
+interactive inverse design in Diffractix Studio, progress monitoring and
+external computational orchestration.
+
+## 33. Assumptions Studio should not make
 
 Studio can expose only today's linear paraxial features at first, as long as its data
 model does not rule out the ideas above. It should not assume that:
