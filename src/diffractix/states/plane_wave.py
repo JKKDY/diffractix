@@ -174,8 +174,9 @@ class PlaneWave(Beam):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
         """Return a numerical copy of this plane wave with all expressions evaluated."""
+        bindings = {} if bindings is None else bindings
         if getattr(type(self), "_is_numerical", False):
             return self
         if self.jones is None:
@@ -199,6 +200,10 @@ class PlaneWave(Beam):
             frame=self.frame.numeric(bindings=bindings),
             label=self.label,
         )
+
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> PlaneWave:
+        """Scale complex amplitude by ``coeff`` and optionally update ``frame``."""
+        return replace(self, amplitude=self.amplitude * coeff, frame=self.frame if frame_out is None else frame_out)
 
     # ------------------------------------------------------------------
     # State Protocols (PlaneWaveLike, FieldLike)

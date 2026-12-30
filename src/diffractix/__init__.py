@@ -64,7 +64,6 @@ from .elements import (
     PhaseGradient,
     Plane,
     Polarizer,
-    Port,
     Retarder,
     Space,
     ThinLens,
@@ -90,18 +89,14 @@ from .graph import (
     SymbolicControlFlowError,
 )
 
-# Systems, compiler, and simulation
-from .compiler import CompileContext, compile_system
+# Systems and simulation
 from .simulation import (
-    CompiledStage,
     Simulation,
     SimulationResult,
-    SimulationResultView,
 )
 from .system import (
     AMBIENT_N,
     WAVELENGTH,
-    Connection,
     Segment,
     SourceNode,
     System,
@@ -158,7 +153,6 @@ __all__ = [
     "Space",
     "Plane",
     "BeamSplitter",
-    "Port",
     "Interface",
     "Mirror",
     "ThinLens",
@@ -185,20 +179,15 @@ __all__ = [
     "ComplexParameter",
     "Symbol",
     "SymbolicControlFlowError",
-    # Systems, compiler & simulation
-    "CompileContext",
-    "compile_system",
+    # Systems & simulation
     "System",
     "Segment",
     "SourceNode",
-    "Connection",
     "SystemValidationError",
     "AMBIENT_N",
     "WAVELENGTH",
-    "CompiledStage",
     "Simulation",
     "SimulationResult",
-    "SimulationResultView",
     # Inverse design
     "Solver",
     "Optimizer",

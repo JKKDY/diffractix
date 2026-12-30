@@ -68,9 +68,9 @@ class Segment:
         def flatten(items):
             for el in items:
                 if isinstance(el, Segment):
-                    yield from (p.element for p in el._placements)
+                    yield from el._placements
                 elif isinstance(el, (OpticalElement, CompositeElement)):
-                    yield el
+                    yield Placement(element=el)
                 elif isinstance(el, Iterable) and not isinstance(el, (str, bytes)):
                     yield from flatten(el)
                 else:
@@ -79,15 +79,16 @@ class Segment:
                         f"got {type(el).__name__}."
                     )
 
-        flat_elements = tuple(flatten(elements))
-        if not flat_elements:
+        flat_placements = tuple(flatten(elements))
+        if not flat_placements:
             raise ValueError("At least one element is required.")
 
+        has_pose = any(v is not None for v in (z, x, angle, d, frame))
         if frame is not None and any(v is not None for v in (z, x, angle, d)):
             raise ValueError("frame cannot be combined with z, x, angle, or d.")
         if d is not None and any(v is not None for v in (z, x, frame)):
             raise ValueError("d cannot be combined with z, x, or frame.")
-        if len(flat_elements) > 1 and any(v is not None for v in (z, x, angle, d, frame)):
+        if len(flat_placements) > 1 and has_pose:
             raise ValueError("A position or pose can only be set for one element.")
 
         if frame is not None and not isinstance(frame, Frame):
@@ -103,10 +104,15 @@ class Segment:
             if isinstance(d, Real) and d < 0:
                 raise ValueError(f"Relative distance d cannot be negative, got {d!r}.")
 
-        for el in flat_elements:
+        if has_pose:
+            p0 = flat_placements[0]
+            if any(v is not None for v in (p0.z, p0.x, p0.angle, p0.d, p0.frame)):
+                raise ValueError("Placement already specifies a position or pose.")
             self._placements.append(
-                Placement(element=el, z=z, x=x, angle=angle, d=d, frame=frame)
+                Placement(element=p0.element, z=z, x=x, angle=angle, d=d, frame=frame)
             )
+        else:
+            self._placements.extend(flat_placements)
         return self
 
     def __repr__(self) -> str:

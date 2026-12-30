@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -39,7 +39,7 @@ class BeamSplitter(OpticalElement):
     R: Node = 0.5
     phase: Node = np.pi / 2
     angle: Node = np.pi / 4
-    _paired_with: BeamSplitter | None = None
+    _paired_with: BeamSplitter | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         super().__post_init__()

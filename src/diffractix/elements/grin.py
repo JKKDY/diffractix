@@ -50,7 +50,7 @@ class GRIN(OpticalElement):
         sin_gd = xp.sin(gd)
         small = xp.abs(self.g) < 1e-12
         g_safe = xp.where(small, 1.0, self.g)
-        B = xp.where(small, self.d, sin_gd / g_safe)
+        B = xp.where(small, self.d * (1.0 - (gd * gd) / 6.0), sin_gd / g_safe)
         C = -self.g * sin_gd
         return (cos_gd, B, C, cos_gd)
 

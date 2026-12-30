@@ -190,8 +190,9 @@ class Frame(OpticalBase):
             return self.compose(_make_numeric_frame(yaw=yaw, pitch=pitch, roll=roll))
         return self.compose(Frame(yaw=yaw, pitch=pitch, roll=roll))
 
-    def compose(self, other: Frame, bindings={}) -> Frame:
+    def compose(self, other: Frame, bindings: dict[Any, Any] | None = None) -> Frame:
         """Compose ``self`` with local transform ``other``: ``T_self @ T_other``."""
+        bindings = {} if bindings is None else bindings
         if self._is_num or other._is_num:
             lhs = self if self._is_num else self.numeric(bindings=bindings)
             rhs = other if other._is_num else other.numeric(bindings=bindings)
@@ -252,8 +253,9 @@ class Frame(OpticalBase):
             yaw=angles[0], pitch=angles[1], roll=angles[2],
         )
 
-    def relative_to(self, ref: Frame, bindings={}) -> RelativePose:
+    def relative_to(self, ref: Frame, bindings: dict[Any, Any] | None = None) -> RelativePose:
         """Compute pose of ``self`` in ``ref``'s coordinates: ``(R_ref^T (r - r_ref), R_ref^T R)``."""
+        bindings = {} if bindings is None else bindings
         if self._is_num or ref._is_num:
             lhs = self if self._is_num else self.numeric(bindings=bindings)
             rhs = ref if ref._is_num else ref.numeric(bindings=bindings)
@@ -290,8 +292,9 @@ class Frame(OpticalBase):
             label=self.label,
         )
 
-    def numeric(self, bindings={}) -> Frame:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Frame:
         """Return a numeric copy of this Frame, evaluating all Node fields."""
+        bindings = {} if bindings is None else bindings
         if self._is_num:
             return self
         return _make_numeric_frame(

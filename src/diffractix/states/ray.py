@@ -94,6 +94,22 @@ class Ray(OpticalState):
         object.__setattr__(self, "jones", _normalize_jones_init(self.jones))
         if isinstance(self.wavelength, InputNode) and self.wavelength.node is not None:
             self.require(self.wavelength > 0)
+        vals = (self.dx, self.dy, self.dz)
+        if all(isinstance(v, InputNode) and v.node is not None and not getattr(v.node, "is_variable", False) for v in vals):
+            try:
+                norm_sq = sum(float(v.evaluate()) ** 2 for v in vals)
+                if norm_sq <= 0.0:
+                    raise ValueError("Ray direction (dx, dy, dz) must be non-zero.")
+            except (KeyError, TypeError, ValueError) as exc:
+                if "must be non-zero" in str(exc):
+                    raise
+
+    def scale(self, coeff: Any, *, frame_out: Any = None) -> Ray:
+        """Scale ray power by ``|coeff|^2`` and optionally update ``frame``."""
+        from dataclasses import replace
+
+        power_scale = xp.real(coeff * xp.conj(coeff))
+        return replace(self, power=self.power * power_scale, frame=self.frame if frame_out is None else frame_out)
 
     @classmethod
     def from_angle(
@@ -184,7 +200,8 @@ class Ray(OpticalState):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Evaluate all ``Node`` expressions into a numerical ``Ray``."""
         if getattr(type(self), "_is_numerical", False):
             return self

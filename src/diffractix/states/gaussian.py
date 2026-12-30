@@ -21,7 +21,10 @@ from diffractix.kernels.abcd import (
     abcd_oblique_interface,
     abcd_step,
     gaussian_field_2d,
+    incidence_geometry as _incidence_geometry,
     inv_2x2,
+    rotate_2x2 as _rotate_2x2,
+    rotate_4x4 as _rotate_4x4,
 )
 from diffractix.kernels.observables import Z_VAC
 from diffractix.simulation.info import CompiledStage
@@ -264,7 +267,8 @@ class GaussianBeam(Beam):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Return a numerical copy of this beam with all expressions evaluated."""
         if getattr(type(self), "_is_numerical", False):
             return self
@@ -479,6 +483,10 @@ class GaussianBeam(Beam):
     def gouy_phase(self) -> Any:
         """Branch-cut-free accumulated Gouy phase ``-Im(log_a)`` [rad]."""
         return -xp.imag(self.log_a)
+
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> GaussianBeam:
+        """Scale complex amplitude by ``coeff`` and optionally update ``frame``."""
+        return replace(self, amplitude=self.amplitude * coeff, frame=self.frame if frame_out is None else frame_out)
 
     @property
     def divergence_angle(self) -> Any:
@@ -754,7 +762,6 @@ def _register_atomic_roots(node: AtomicNode, ctx: Any) -> dict[str, Any]:
         "frame_out": node.frame_out.register_roots(ctx),
         "n_in": ctx.add_root(node.n_in),
         "n_out": ctx.add_root(node.n_out),
-        "length": ctx.add_root(node.element.element_length),
     }
 
 
@@ -781,42 +788,8 @@ class FusedABCDNode(IRNode):
     label: str = ""
 
     def register_roots(self, ctx: Any) -> tuple[dict[str, Any], ...]:
-        """Register all child nodes' operators, frames, refractive indices, and lengths."""
+        """Register all child nodes' operators, frames, and refractive indices."""
         return tuple(_register_atomic_roots(node, ctx) for node in self.nodes)
-
-
-def _incidence_geometry(rel: Any) -> tuple[Any, Any, Any, Any]:
-    """Return ``(cos_i, sin2_i, cos_phi, sin_phi)`` from ``RelativePose``."""
-    cos_i = xp.abs(rel.R[2, 2])
-    nx = rel.R[0, 2]
-    ny = rel.R[1, 2]
-    sin2_i = nx * nx + ny * ny
-    nonzero = sin2_i > 1e-30
-    sin_i = xp.where(nonzero, xp.sqrt(xp.where(nonzero, sin2_i, 1.0)), 1.0)
-    cos_phi = xp.where(nonzero, nx / sin_i, 1.0)
-    sin_phi = xp.where(nonzero, ny / sin_i, 0.0)
-    return cos_i, sin2_i, cos_phi, sin_phi
-
-
-def _rotate_2x2(M_2x2: Any, cos_phi: Any, sin_phi: Any) -> Any:
-    """Compute ``R_2 @ M_2x2 @ R_2^T`` for 2D rotation ``R_2(phi)``."""
-    R2 = xp.stack([
-        xp.stack([cos_phi, -sin_phi]),
-        xp.stack([sin_phi, cos_phi]),
-    ])
-    return xp.dot(R2, xp.dot(M_2x2, R2.T))
-
-
-def _rotate_4x4(M_4x4: Any, cos_phi: Any, sin_phi: Any) -> Any:
-    """Conjugate 4x4 ABCD matrix from ``(t, s)`` incidence plane back to ``(x, y)``."""
-    z = 0.0 * (cos_phi + sin_phi)
-    R4 = xp.stack([
-        xp.stack([cos_phi, -sin_phi, z, z]),
-        xp.stack([sin_phi, cos_phi, z, z]),
-        xp.stack([z, z, cos_phi, -sin_phi]),
-        xp.stack([z, z, sin_phi, cos_phi]),
-    ])
-    return xp.dot(R4, xp.dot(M_4x4, R4.T))
 
 
 def _is_fusable_abcd(node: IRNode) -> bool:

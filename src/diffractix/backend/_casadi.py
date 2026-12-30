@@ -301,32 +301,80 @@ def _pack_concrete_outputs(out, out_is_tuple, out_specs):
     return cols
 
 
-def _unpack_dm_inputs(dm_args, arg_entries):
-    reconstructed = []
+def _flatten_vjp_tree(obj, mx_inputs, traced_specs, probe_out):
+    """Recursively flatten tuple/list args for CasADi custom_vjp callbacks."""
+    if isinstance(obj, _Array):
+        shape = obj.shape
+        dtype = obj.dtype
+        is_complex = isinstance(obj, _Complex)
+        idx = len(traced_specs)
+        traced_specs.append((shape, dtype, is_complex))
+        if is_complex:
+            re, im = _parts(obj)
+            mx_inputs.extend([_as_mx(re, shape).data, _as_mx(im, shape).data])
+        else:
+            mx_inputs.append(_as_mx(obj, shape).data)
+        probe_out.append(_probe_value(obj))
+        return ("leaf", idx)
+    if isinstance(obj, (tuple, list)):
+        child_specs = []
+        child_probes = []
+        for item in obj:
+            child_specs.append(_flatten_vjp_tree(item, mx_inputs, traced_specs, child_probes))
+        probe_out.append(type(obj)(child_probes))
+        return ("seq", type(obj), tuple(child_specs))
+    probe_out.append(obj)
+    return ("const", obj)
+
+
+def _unflatten_vjp_tree(spec, flat_leaves):
+    kind = spec[0]
+    if kind == "leaf":
+        return flat_leaves[spec[1]]
+    if kind == "seq":
+        _, seq_type, child_specs = spec
+        return seq_type(_unflatten_vjp_tree(c, flat_leaves) for c in child_specs)
+    return spec[1]
+
+
+def _extract_grad_leaves(grad_obj, spec, out_leaves):
+    kind = spec[0]
+    if kind == "leaf":
+        out_leaves[spec[1]] = grad_obj
+        return
+    if kind == "seq":
+        _, _, child_specs = spec
+        if grad_obj is None:
+            for c in child_specs:
+                _extract_grad_leaves(None, c, out_leaves)
+            return
+        for g_item, c in zip(grad_obj, child_specs):
+            _extract_grad_leaves(g_item, c, out_leaves)
+
+
+def _unpack_dm_inputs(dm_args, arg_specs, traced_specs):
+    flat_leaves = []
     slot = 0
-    for is_traced, spec in arg_entries:
-        if not is_traced:
-            reconstructed.append(spec)
-            continue
-        shape, dtype, is_complex = spec
+    for shape, dtype, is_complex in traced_specs:
         if is_complex:
             re = np.asarray(dm_args[slot], dtype=float).reshape(shape)
             im = np.asarray(dm_args[slot + 1], dtype=float).reshape(shape)
             slot += 2
-            reconstructed.append((re + 1j * im).astype(dtype, copy=False))
+            flat_leaves.append((re + 1j * im).astype(dtype, copy=False))
         else:
             arr = np.asarray(dm_args[slot], dtype=float).reshape(shape)
             slot += 1
-            reconstructed.append(arr.astype(dtype, copy=False))
-    return reconstructed
+            flat_leaves.append(arr.astype(dtype, copy=False))
+    return [_unflatten_vjp_tree(spec, flat_leaves) for spec in arg_specs]
 
 
 class _CustomVJPReverse(ca.Callback):
-    def __init__(self, name, fwd, bwd, arg_entries, in_sizes, out_is_tuple, out_specs, out_sizes, nadj, opts):
+    def __init__(self, name, fwd, bwd, arg_specs, traced_specs, in_sizes, out_is_tuple, out_specs, out_sizes, nadj, opts):
         ca.Callback.__init__(self)
         self.fwd = fwd
         self.bwd = bwd
-        self.arg_entries = arg_entries
+        self.arg_specs = arg_specs
+        self.traced_specs = traced_specs
         self.in_sizes = in_sizes
         self.out_is_tuple = out_is_tuple
         self.out_specs = out_specs
@@ -354,7 +402,7 @@ class _CustomVJPReverse(ca.Callback):
         return ca.Sparsity.dense(self.in_sizes[i], self.nadj)
 
     def eval(self, arg):
-        primal_args = _unpack_dm_inputs(arg[: self.n_in_p], self.arg_entries)
+        primal_args = _unpack_dm_inputs(arg[: self.n_in_p], self.arg_specs, self.traced_specs)
         _, res = self.fwd(*primal_args)
 
         adj_mats = [np.asarray(arg[self.n_in_p + self.n_out_p + j], dtype=float) for j in range(self.n_out_p)]
@@ -381,15 +429,16 @@ class _CustomVJPReverse(ca.Callback):
             if not isinstance(grads, tuple):
                 grads = (grads,)
 
+            grad_leaves = [None] * len(self.traced_specs)
+            for g_arg, spec in zip(grads, self.arg_specs):
+                _extract_grad_leaves(g_arg, spec, grad_leaves)
+
             in_slot = 0
-            for g_arg, (is_traced, spec) in zip(grads, self.arg_entries):
-                if not is_traced:
-                    continue
-                shape, _dtype, is_complex = spec
-                if g_arg is None:
+            for g_leaf, (shape, _dtype, is_complex) in zip(grad_leaves, self.traced_specs):
+                if g_leaf is None:
                     in_slot += 2 if is_complex else 1
                     continue
-                g_arr = np.asarray(g_arg)
+                g_arr = np.asarray(g_leaf)
                 if g_arr.shape != shape:
                     g_arr = np.broadcast_to(g_arr, shape)
                 if is_complex:
@@ -406,20 +455,19 @@ class _CustomVJPReverse(ca.Callback):
 
 
 class _CustomVJPCallback(ca.Callback):
-    def __init__(self, fun, fwd, bwd, arg_entries, out_is_tuple, out_specs):
+    def __init__(self, fun, fwd, bwd, arg_specs, traced_specs, out_is_tuple, out_specs):
         ca.Callback.__init__(self)
         self.fun = fun
         self.fwd = fwd
         self.bwd = bwd
-        self.arg_entries = arg_entries
+        self.arg_specs = arg_specs
+        self.traced_specs = traced_specs
         self.out_is_tuple = out_is_tuple
         self.out_specs = out_specs
         self.in_sizes = []
-        for is_traced, spec in arg_entries:
-            if is_traced:
-                shape, _dtype, is_complex = spec
-                sz = prod(shape)
-                self.in_sizes.extend([sz, sz] if is_complex else [sz])
+        for shape, _dtype, is_complex in traced_specs:
+            sz = prod(shape)
+            self.in_sizes.extend([sz, sz] if is_complex else [sz])
         self.out_sizes = []
         for shape, _dtype, is_complex in out_specs:
             sz = prod(shape)
@@ -440,7 +488,7 @@ class _CustomVJPCallback(ca.Callback):
         return ca.Sparsity.dense(self.out_sizes[i], 1)
 
     def eval(self, arg):
-        concrete_args = _unpack_dm_inputs(arg, self.arg_entries)
+        concrete_args = _unpack_dm_inputs(arg, self.arg_specs, self.traced_specs)
         out = self.fun(*concrete_args)
         return _pack_concrete_outputs(out, self.out_is_tuple, self.out_specs)
 
@@ -449,7 +497,7 @@ class _CustomVJPCallback(ca.Callback):
 
     def get_reverse(self, nadj, name, inames, onames, opts):
         rev = _CustomVJPReverse(
-            name, self.fwd, self.bwd, self.arg_entries, self.in_sizes,
+            name, self.fwd, self.bwd, self.arg_specs, self.traced_specs, self.in_sizes,
             self.out_is_tuple, self.out_specs, self.out_sizes, nadj, opts,
         )
         self._refs.append(rev)
@@ -462,24 +510,12 @@ def custom_vjp(fun, fwd, bwd):
         if not _contains_mx(args):
             return fun(*args)
 
-        arg_entries = []
+        arg_specs = []
+        traced_specs = []
         mx_inputs = []
         probe_args = []
         for arg in args:
-            if isinstance(arg, _Array):
-                shape = arg.shape
-                dtype = arg.dtype
-                is_complex = isinstance(arg, _Complex)
-                arg_entries.append((True, (shape, dtype, is_complex)))
-                if is_complex:
-                    re, im = _parts(arg)
-                    mx_inputs.extend([_as_mx(re, shape).data, _as_mx(im, shape).data])
-                else:
-                    mx_inputs.append(_as_mx(arg, shape).data)
-                probe_args.append(_probe_value(arg))
-            else:
-                arg_entries.append((False, arg))
-                probe_args.append(arg)
+            arg_specs.append(_flatten_vjp_tree(arg, mx_inputs, traced_specs, probe_args))
 
         probe_out = fun(*probe_args)
         out_is_tuple = isinstance(probe_out, tuple)
@@ -489,7 +525,7 @@ def custom_vjp(fun, fwd, bwd):
             arr = np.asarray(item)
             out_specs.append((arr.shape, arr.dtype, arr.dtype.kind == "c"))
 
-        cb = _register_callback(_CustomVJPCallback(fun, fwd, bwd, arg_entries, out_is_tuple, out_specs))
+        cb = _register_callback(_CustomVJPCallback(fun, fwd, bwd, arg_specs, traced_specs, out_is_tuple, out_specs))
         mx_outputs = cb.call(mx_inputs)
 
         wrapped_outs = []

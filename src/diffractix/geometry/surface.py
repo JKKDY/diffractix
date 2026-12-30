@@ -290,8 +290,9 @@ class Surface(OpticalBase, ABC):
                 object.__setattr__(inst, name, values[slot])
         return inst
 
-    def numeric(self, bindings={}):
+    def numeric(self, bindings: dict[Any, Any] | None = None):
         """Return a numeric copy of this Surface, evaluating all Node fields."""
+        bindings = {} if bindings is None else bindings
         if self._is_num:
             return self
         num_cls = _numerical_type(type(self))

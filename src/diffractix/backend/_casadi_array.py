@@ -144,6 +144,14 @@ class MXArray(_Array):
     def ravel(self):
         return MXArray(self.data, (self.size,), self.dtype)
 
+    @property
+    def real(self):
+        return self
+
+    @property
+    def imag(self):
+        return MXArray(ca.MX.zeros(self.size, 1), self.shape, self.dtype)
+
     def astype(self, dtype):
         target = np.dtype(dtype)
         if target == self.dtype:
@@ -269,8 +277,10 @@ def _complex_op(name, *args):
         ea = xp.exp(a)
         return _Complex(ea * xp.cos(b), ea * xp.sin(b))
     if name == "log":
-        r = xp.sqrt(a * a + b * b)
-        return _Complex(xp.log(r), xp.arctan2(b, a))
+        norm2 = a * a + b * b
+        nz = norm2 > 0
+        r = xp.where(nz, xp.sqrt(xp.where(nz, norm2, 1.0)), 1.0)
+        return _Complex(xp.where(nz, xp.log(r), -np.inf), xp.where(nz, xp.arctan2(b, a), 0.0))
     if name == "sqrt":
         norm2 = a * a + b * b
         nz = norm2 > 0
@@ -314,7 +324,14 @@ def _complex_op(name, *args):
             if not _is_complex(args[1]):
                 return _Complex(a / c, b / c)
             norm = c * c + d * d
-            return _Complex((a * c + b * d) / norm, (b * c - a * d) / norm)
+            nz = norm > 0
+            safe_norm = xp.where(nz, norm, 1.0)
+            re_num = a * c + b * d
+            im_num = b * c - a * d
+            return _Complex(
+                xp.where(nz, re_num / safe_norm, re_num / norm),
+                xp.where(nz, im_num / safe_norm, im_num / norm),
+            )
         if name == "power":
             if not isinstance(args[1], _Array) and np.shape(args[1]) == () and not _is_complex(args[1]):
                 if args[1] == 0:

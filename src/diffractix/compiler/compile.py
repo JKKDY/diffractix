@@ -13,9 +13,7 @@ from diffractix.compiler.flatten import ResolvedSystem, flatten_and_resolve
 from diffractix.compiler.fuse import fuse_spaces_and_identities
 from diffractix.compiler.ir import (
     AtomicNode,
-    CompositeMaskNode,
     EnterNode,
-    FlatStackNode,
     IRNode,
     IRSegment,
 )
@@ -49,14 +47,14 @@ def build_atomic_ir(resolved: ResolvedSystem) -> tuple[AtomicNode, ...]:
 
 def partition_by_family(
     nodes: tuple[IRNode, ...],
-    resolved: ResolvedSystem,
+    resolved: ResolvedSystem | type[Any],
     ctx: CompileContext,
     *,
     model: Family | None = None,
     escalate: bool = False,
 ) -> tuple[IRSegment, ...]:
     """Partition atomic IR nodes into contiguous per-family segments."""
-    source_cls = type(resolved.source)
+    source_cls = resolved if isinstance(resolved, type) else type(resolved.source)
     family = model if model is not None else getattr(source_cls, "native_family", None)
     if family is None:
         raise SystemValidationError([
@@ -161,20 +159,6 @@ def _register_ir_node_roots(node: IRNode, ctx: CompileContext) -> Any:
         return {
             "frame": None if node.frame is None else node.frame.register_roots(ctx),
             "n": None if node.n is None else ctx.add_root(node.n),
-        }
-    if isinstance(node, FlatStackNode):
-        return {
-            "n_in": ctx.add_root(node.n_in),
-            "n_out": ctx.add_root(node.n_out),
-            "layers": tuple((ctx.add_root(n_l), ctx.add_root(d_l)) for n_l, d_l in node.layers),
-            "frame_in": node.frame_in.register_roots(ctx),
-            "frame_out": node.frame_out.register_roots(ctx),
-        }
-    if isinstance(node, CompositeMaskNode):
-        return {
-            "elements": tuple(el.register_roots(ctx) for el in node.elements),
-            "frame": node.frame.register_roots(ctx),
-            "n": ctx.add_root(node.n),
         }
     register_fn = getattr(node, "register_roots", None)
     if callable(register_fn):

@@ -9,19 +9,18 @@ import numpy as np
 
 from diffractix.backend import tracing_errors, xp
 from diffractix.geometry import Frame
-from diffractix.states.beamlets import Beamlets
+from diffractix.kernels.phase import reduced_phasor
 from diffractix.states.field import Field, _ensure_domain, _expand_to_vector
 from diffractix.states.gaussian import GaussianBeam
-from diffractix.states.modal import ModalBeam
-from diffractix.states.moment import MomentBeam
 from diffractix.states.plane_wave import PlaneWave
-from diffractix.states.ray_bundle import RayBundle
+from diffractix.states.protocols import FieldLike
 from diffractix.states.state import OpticalState
 
 
 def _phase_factor(dphi: Any) -> Any:
-    """Differentiable ``exp(i * dphi)`` using real cos/sin (works on Autograd, JAX, CasADi)."""
-    return xp.cos(dphi) + 1j * xp.sin(dphi)
+    """Range-reduced differentiable ``exp(i * dphi)`` (works on Autograd, JAX, CasADi)."""
+    phasor, _ = reduced_phasor(dphi, 0.0)
+    return phasor
 
 
 def _unwrap_primal(val: Any) -> Any:
@@ -59,23 +58,7 @@ def scale_state(
     frame_out: Frame | None = None,
 ) -> OpticalState:
     """Scale ``state`` by a complex field amplitude ``coeff`` (power by ``|coeff|^2``)."""
-    target_frame = state.frame if frame_out is None else frame_out
-    if isinstance(state, Field):
-        return replace(state, psi=state.psi * coeff, frame=target_frame)
-    if isinstance(state, PlaneWave):
-        return replace(state, amplitude=state.amplitude * coeff, frame=target_frame)
-    if isinstance(state, GaussianBeam):
-        return replace(state, amplitude=state.amplitude * coeff, frame=target_frame)
-    if isinstance(state, ModalBeam):
-        return replace(state, coeffs=state.coeffs * coeff, frame=target_frame)
-    if isinstance(state, Beamlets):
-        return replace(state, amplitudes=state.amplitudes * coeff, frame=target_frame)
-    power_scale = xp.real(coeff * xp.conj(coeff))
-    if isinstance(state, RayBundle):
-        return replace(state, power=state.power * power_scale, frame=target_frame)
-    if isinstance(state, MomentBeam):
-        return replace(state, power=state.power * power_scale, frame=target_frame)
-    raise TypeError(f"Cannot scale optical state of type {type(state).__name__}.")
+    return state.scale(coeff, frame_out=frame_out)
 
 
 def _promote_to_common_fields(
@@ -85,6 +68,12 @@ def _promote_to_common_fields(
     samples: int = 64,
 ) -> tuple[Field, Field]:
     """Promote two states onto a shared Cartesian ``Field`` grid preserving coherence IDs."""
+    for st in (state_a, state_b):
+        if not isinstance(st, Field) and not isinstance(st, FieldLike):
+            raise TypeError(
+                f"Cannot escalate {type(st).__name__} to Field for beam combination: "
+                "state does not implement FieldLike."
+            )
     if isinstance(state_a, Field) and isinstance(state_b, Field):
         fa = state_a.to_cartesian() if state_a.layout == "radial" else state_a
         fb = state_b.to_cartesian() if state_b.layout == "radial" else state_b
@@ -129,6 +118,17 @@ def _combine_fields(
         raise ValueError(
             f"Cannot combine Fields with different grid shapes: {fa.psi.shape[-2:]} vs {fb.psi.shape[-2:]}."
         )
+    if not (
+        _arrays_close_or_traced(fa.x, fb.x, rtol=1e-6, atol=1e-12)
+        and _arrays_close_or_traced(fa.y, fb.y, rtol=1e-6, atol=1e-12)
+        and _arrays_close_or_traced(fa.dx, fb.dx, rtol=1e-6, atol=1e-12)
+        and _arrays_close_or_traced(fa.dy, fb.dy, rtol=1e-6, atol=1e-12)
+    ):
+        raise ValueError("Cannot combine Fields with mismatched spatial grids (x, y, dx, dy).")
+    if not _arrays_close_or_traced(fa.wavelength, fb.wavelength, rtol=1e-6, atol=1e-15):
+        raise ValueError("Cannot combine Fields with different wavelengths.")
+    if not _arrays_close_or_traced(fa.n, fb.n, rtol=1e-6, atol=1e-12):
+        raise ValueError("Cannot combine Fields with different ambient refractive indices.")
 
     use_vector = (fa.pol_mode != "scalar") or (fb.pol_mode != "scalar")
     psi_a = _expand_to_vector(fa.psi, fa.pol_mode, fa.jones_vec) if use_vector else fa.psi
@@ -196,6 +196,10 @@ def combine_states(
         return scale_state(state_b, c_b, frame_out=frame_out)
 
     target_frame = state_a.frame if frame_out is None else frame_out
+    wl_a = getattr(state_a, "wavelength", None)
+    wl_b = getattr(state_b, "wavelength", None)
+    if wl_a is not None and wl_b is not None and not _arrays_close_or_traced(wl_a, wl_b, rtol=1e-6, atol=1e-15):
+        raise ValueError("Cannot combine states with different wavelengths.")
     same_coh = _coherence_id_of(state_a) == _coherence_id_of(state_b)
 
     # 1. Mode-matched coherent PlaneWave interference

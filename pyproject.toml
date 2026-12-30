@@ -8,7 +8,7 @@ version = "0.1.0"
 authors = [
   { name = "JKKDY" },
 ]
-description = "Differentiable paraxial optics and inverse design."
+description = "Differentiable multi-fidelity optics and inverse design."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]

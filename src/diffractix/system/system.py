@@ -408,6 +408,30 @@ class System:
             if placement.frame is not None:
                 visit(placement.frame)
 
+        from diffractix.elements.beam_splitter import Port
+
+        def visit_graph_endpoint(ep: Any) -> None:
+            node = ep.node if isinstance(ep, Port) else ep
+            if isinstance(node, SourceNode):
+                visit(node.state)
+                if node.frame is not None:
+                    visit(node.frame)
+            elif isinstance(node, Segment):
+                for p in node.placements:
+                    visit(p.element)
+                    if p.frame is not None:
+                        visit(p.frame)
+            elif isinstance(node, OpticalBase):
+                visit(node)
+
+        for src in self._sources:
+            visit_graph_endpoint(src)
+        for conn in self._connections:
+            visit_graph_endpoint(conn.src)
+            visit_graph_endpoint(conn.dst)
+            if conn.frame is not None:
+                visit(conn.frame)
+
         constraints.extend(label_constraints((self.ambient_n > 0,), "Ambient refractive index > 0"))
         return tuple(constraints)
 
@@ -466,6 +490,59 @@ class System:
                     parts.append(f"angle={format_node(p.angle)}")
                 return "@" + ",".join(parts)
             return "relative"
+
+        if self.is_graph:
+            from diffractix.elements.beam_splitter import Port
+
+            def format_ep(ep: Any) -> str:
+                if isinstance(ep, Port):
+                    name = getattr(ep.node, "label", None) or type(ep.node).__name__
+                    return f"{name}.{ep.name}"
+                if isinstance(ep, SourceNode):
+                    return ep.label or f"Source({type(ep.state).__name__})"
+                return getattr(ep, "label", None) or type(ep).__name__
+
+            def format_conn_pose(c: Connection) -> str:
+                if c.frame is not None:
+                    return "Frame(...)"
+                parts = []
+                if c.d is not None:
+                    parts.append(f"+d={format_node(c.d)}")
+                if c.angle is not None:
+                    parts.append(f"angle={format_node(c.angle)}")
+                return ", ".join(parts) if parts else "-"
+
+            rows = [
+                (str(i), f"{format_ep(c.src)} -> {format_ep(c.dst)}", format_conn_pose(c))
+                for i, c in enumerate(self._connections)
+            ]
+            headers = ("#", "Connection", "Pose")
+            widths = [
+                max(len(h), *(len(r[c]) for r in rows)) if rows else len(h)
+                for c, h in enumerate(headers)
+            ]
+
+            def format_row(row):
+                return "    ".join(value.ljust(width) for value, width in zip(row, widths))
+
+            divider = "-" * (sum(widths) + 4 * (len(widths) - 1))
+            src_desc = ", ".join(
+                f"{s.label or type(s.state).__name__}({type(s.state).__name__})"
+                for s in self._sources
+            ) or "-"
+            lines = [
+                "Optical Graph System",
+                "",
+                format_row(headers),
+                divider,
+                *(format_row(r) for r in rows),
+                divider,
+                "",
+                f"Sources: {src_desc}",
+                f"Ambient n: {self.ambient_n.value:.4g}",
+                f"Constraints: {len(self.constraints)}",
+            ]
+            return "\n".join(lines)
 
         rows = [
             (

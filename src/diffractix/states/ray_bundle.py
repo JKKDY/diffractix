@@ -209,6 +209,11 @@ class RayBundle(OpticalState):
         object.__setattr__(self, "valid", val_arr)
         object.__setattr__(self, "jones", j_arr)
 
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> RayBundle:
+        """Scale ray powers by ``|coeff|^2`` and optionally update ``frame``."""
+        power_scale = xp.real(coeff * xp.conj(coeff))
+        return replace(self, power=self.power * power_scale, frame=self.frame if frame_out is None else frame_out)
+
     # ------------------------------------------------------------------
     # Factories
     # ------------------------------------------------------------------
@@ -363,7 +368,8 @@ class RayBundle(OpticalState):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Return a numeric copy evaluating ``n``, ``wavelength``, and ``frame``."""
         if getattr(type(self), "_is_numerical", False):
             return self

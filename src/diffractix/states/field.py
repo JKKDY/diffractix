@@ -12,6 +12,7 @@ from diffractix.compiler.fuse import _same_frame, collapse_flat_stacks, fuse_mas
 from diffractix.compiler.ir import (
     AtomicNode,
     CompositeMaskNode,
+    EnterNode,
     FlatStackNode,
     IRNode,
     IRSegment,
@@ -59,12 +60,8 @@ from diffractix.system.symbols import WAVELENGTH
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class FieldEnterNode(IRNode):
-    """Entry or handoff node prepended by ``FieldFamily.optimize``."""
-
-    source_family: Family | None = None
-    label: str = "field_enter"
+# Backwards-compatible alias for core EnterNode
+FieldEnterNode = EnterNode
 
 
 @dataclass(frozen=True)
@@ -260,7 +257,7 @@ def _ensure_domain(state: Field, target: Literal["space", "spectrum"]) -> Field:
         w_pq = xp.ones_like(h) * (state.dx * state.dy)
         k = state.k
         if state.paired_H is not None:
-            E_full = state.psi
+            E_full = state.paired_E if state.paired_E is not None else state.psi
             if E_full.shape[1] == 2:
                 # Reconstruct 3-component surface E if only transverse stored
                 E_full = xp.concatenate([E_full, xp.zeros_like(E_full[:, :1, :, :])], axis=1)
@@ -287,6 +284,7 @@ def _ensure_domain(state: Field, target: Literal["space", "spectrum"]) -> Field:
                 psi=psi_k,
                 domain="spectrum",
                 surface=PlaneSurface(),
+                paired_E=None,
                 paired_H=None,
                 paired_D=None,
                 pol_mode="vector",
@@ -352,6 +350,7 @@ class Field(Beam):
     layout: str = "cartesian"
     pol_mode: Literal["scalar", "uniform_jones", "vector"] = "scalar"
     jones_vec: Any | None = None
+    paired_E: Any | None = None
     paired_H: Any | None = None
     paired_D: Any | None = None
     radial_data: dict[str, Any] | None = None
@@ -377,6 +376,7 @@ class Field(Beam):
         layout: str = "cartesian",
         pol_mode: Literal["scalar", "uniform_jones", "vector"] = "scalar",
         jones_vec: Any | None = None,
+        paired_E: Any | None = None,
         paired_H: Any | None = None,
         paired_D: Any | None = None,
         radial_data: dict[str, Any] | None = None,
@@ -448,6 +448,7 @@ class Field(Beam):
         object.__setattr__(self, "layout", layout)
         object.__setattr__(self, "pol_mode", pol_mode)
         object.__setattr__(self, "jones_vec", jones_vec)
+        object.__setattr__(self, "paired_E", paired_E)
         object.__setattr__(self, "paired_H", paired_H)
         object.__setattr__(self, "paired_D", paired_D)
         object.__setattr__(self, "radial_data", radial_data)
@@ -548,7 +549,37 @@ class Field(Beam):
         y = xp.asarray(y_lo + np.arange(ny, dtype=np.float64) * dy, dtype=xp.float64)
         X, Y = xp.meshgrid(x, y, indexing="xy")
 
+        first = beams[0]
+        if wavelength is None:
+            wl_raw = _unwrap_node(getattr(first, "wavelength", None))
+            wavelength = wl_raw
+        if n is None:
+            n_raw = _unwrap_node(getattr(first, "n", None))
+            n = n_raw if n_raw is not None else Symbol("ambient_n")
+        if frame is None:
+            frame = getattr(first, "frame", Frame.identity())
+        if surface is None:
+            surface = PlaneSurface()
+
+        def _beam_opl(b: Any) -> Any:
+            opl = getattr(b, "opl", None)
+            if opl is None:
+                return 0.0
+            return opl.evaluate() if hasattr(opl, "evaluate") else opl
+
+        wl_num = wavelength.evaluate() if hasattr(wavelength, "evaluate") else wavelength
+        opl0 = _beam_opl(first)
+        carrier: Any = (2.0 * np.pi / wl_num) * opl0 if wl_num is not None else 0.0
+
         parts = [_sample_single_beam(b, X, Y) for b in beams]
+        if coherent and len(beams) > 1 and wl_num is not None:
+            phased_parts = []
+            for b, (p, j, m) in zip(beams, parts, strict=True):
+                d_opl = _beam_opl(b) - opl0
+                dphi = (2.0 * np.pi / wl_num) * d_opl
+                phasor, _ = reduced_phasor(dphi, 0.0)
+                phased_parts.append((p * phasor, j, m))
+            parts = phased_parts
         modes = {m for _, _, m in parts}
 
         if coherent:
@@ -578,27 +609,6 @@ class Field(Beam):
                 psi = xp.concatenate([_expand_to_vector(p, m, j) for p, j, m in parts], axis=0)
                 pol_mode = "vector"
                 jones_vec = None
-
-        first = beams[0]
-        if wavelength is None:
-            wl_raw = _unwrap_node(getattr(first, "wavelength", None))
-            wavelength = wl_raw
-        if n is None:
-            n_raw = _unwrap_node(getattr(first, "n", None))
-            n = n_raw if n_raw is not None else Symbol("ambient_n")
-        if frame is None:
-            frame = getattr(first, "frame", Frame.identity())
-        if surface is None:
-            surface = PlaneSurface()
-
-        carrier: Any = 0.0
-        if len(beams) == 1:
-            opl = getattr(first, "opl", None)
-            if opl is not None:
-                opl_val = opl.evaluate() if hasattr(opl, "evaluate") else opl
-                wl_num = wavelength.evaluate() if hasattr(wavelength, "evaluate") else wavelength
-                if wl_num is not None:
-                    carrier = (2.0 * np.pi / wl_num) * opl_val
 
         k_val: float | None = None
         try:
@@ -768,13 +778,21 @@ class Field(Beam):
     def sample_field(self, x: Any, y: Any) -> Any:
         """Return the spatial field array if ``(x, y)`` matches this field's grid."""
         spatial = self.to_domain("space")
-        if (
-            xp.shape(x) == (spatial.psi.shape[-2], spatial.psi.shape[-1])
-            and np.allclose(np.asarray(x[0, :]), np.asarray(spatial.x))
-            and np.allclose(np.asarray(y[:, 0]), np.asarray(spatial.y))
-        ):
-            return _expand_to_vector(spatial.psi, spatial.pol_mode, spatial.jones_vec)
+        if xp.shape(x) == (spatial.psi.shape[-2], spatial.psi.shape[-1]):
+            try:
+                same_grid = bool(
+                    np.allclose(np.asarray(x[0, :]), np.asarray(spatial.x))
+                    and np.allclose(np.asarray(y[:, 0]), np.asarray(spatial.y))
+                )
+            except (*tracing_errors(), TypeError, ValueError):
+                same_grid = True
+            if same_grid:
+                return _expand_to_vector(spatial.psi, spatial.pol_mode, spatial.jones_vec)
         raise NotImplementedError("Resampling Field onto a different grid is not yet implemented.")
+
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> Field:
+        """Scale field amplitude by ``coeff`` and optionally update ``frame``."""
+        return replace(self, psi=self.psi * coeff, frame=self.frame if frame_out is None else frame_out)
 
     # ------------------------------------------------------------------
     # Domain & observable properties
@@ -845,8 +863,11 @@ class Field(Beam):
         state = self._numeric_state()
         phase, _ = reduced_phasor(state.carrier, 0.0)
         if state.paired_H is not None:
-            hx, hy, hz = state.paired_H
-            return (hx * phase, hy * phase, hz * phase)
+            return (
+                state.paired_H[:, 0] * phase,
+                state.paired_H[:, 1] * phase,
+                state.paired_H[:, 2] * phase,
+            )
         Ex_k, Ey_k, kx, ky, kz, mask = state._vector_spectrum()
         Ez_k = reconstruct_ez(Ex_k, Ey_k, kx, ky, kz, mask=mask)
         Hx_k, Hy_k, Hz_k = reconstruct_H_k(Ex_k, Ey_k, Ez_k, kx, ky, kz, state.k_vac, Z_VAC)
@@ -1123,7 +1144,8 @@ def _apply_curved_interface(
         out_paired = out_paired * sqrt_r
 
     if is_pol:
-        # out_primary has shape (K, 3, Ny, Nx); store transverse (K, 2, Ny, Nx) + full paired H
+        # out_primary has shape (K, 3, Ny, Nx); store transverse (K, 2, Ny, Nx) in psi
+        # and full 3-component surface E in paired_E alongside paired_H for exact reconstruction.
         psi_out = out_primary[:, :2, :, :]
         new_state = replace(
             spec_state,
@@ -1134,6 +1156,7 @@ def _apply_curved_interface(
             surface=surface,
             pol_mode="vector",
             jones_vec=None,
+            paired_E=out_primary,
             paired_H=out_paired,
             paired_D=None,
         )
@@ -1215,7 +1238,7 @@ class FieldFamily(Family):
             fused_curved.append(cur)
             i += 1
 
-        out: list[IRNode] = [FieldEnterNode(source_family=segment.source_family)]
+        out: list[IRNode] = [EnterNode(source_family=segment.source_family, target_family=self, label="field_enter")]
         domain: Literal["space", "spectrum"] = "space"
         layout_converted = False
 
@@ -1261,6 +1284,8 @@ class FieldFamily(Family):
             el = node.element
             if is_identity_element(el):
                 out.append(node)
+                if not _same_frame(node.frame_in, node.frame_out):
+                    domain = "space"
             elif el.is_propagation:
                 ensure("spectrum")
                 out.append(node)
@@ -1333,17 +1358,40 @@ class FieldFamily(Family):
                 n_in = values[p_slots["n_out"]]
                 spec_state = _ensure_domain(state, "spectrum")
                 ny, nx = spec_state.psi.shape[-2], spec_state.psi.shape[-1]
+                Lx = float(nx) * spec_state.dx
+                Ly = float(ny) * spec_state.dy
                 kx, ky = spatial_freq_grid(nx, ny, spec_state.dx, spec_state.dy)
                 k = 2.0 * np.pi * n_in / spec_state.wavelength
-                psi_p, new_carrier = propagate_asm(
-                    spec_state.psi,
-                    kx,
-                    ky,
-                    k,
-                    d,
-                    nu_max=spec_state.nu_max,
-                    carrier=spec_state.carrier,
-                )
+                use_asm = False
+                if spec_state.nu_max is not None:
+                    try:
+                        bx = asm_padding_bound(Lx, Lx, d, spec_state.nu_max, k)
+                        by = asm_padding_bound(Ly, Ly, d, spec_state.nu_max, k)
+                        use_asm = bool(Lx >= float(bx) and Ly >= float(by))
+                    except (*tracing_errors(), TypeError, ValueError):
+                        use_asm = False
+                if use_asm:
+                    psi_p, new_carrier = propagate_asm(
+                        spec_state.psi,
+                        kx,
+                        ky,
+                        k,
+                        d,
+                        nu_max=spec_state.nu_max,
+                        carrier=spec_state.carrier,
+                    )
+                else:
+                    psi_p, new_carrier = propagate_bl_asm(
+                        spec_state.psi,
+                        kx,
+                        ky,
+                        k,
+                        d,
+                        Lx,
+                        Ly,
+                        carrier=spec_state.carrier,
+                        nu_max=spec_state.nu_max,
+                    )
                 spec_state = replace(spec_state, psi=psi_p, n=n_in, carrier=new_carrier, domain="spectrum")
                 iface_num = iface_el.with_values(i_slots["element"], values)
                 surface_num = iface_num.surface  # type: ignore[attr-defined]
@@ -1359,7 +1407,7 @@ class FieldFamily(Family):
                 label=node.label,
             )
 
-        if isinstance(node, FieldEnterNode):
+        if isinstance(node, EnterNode):
             cached_width: list[tuple[float, float] | None] = [None]
 
             def enter_exec(state: OpticalState, values: tuple[Any, ...]):
@@ -1443,6 +1491,9 @@ class FieldFamily(Family):
                     if isinstance(el, JonesMask) and Symmetry.UNIFORM in el.symmetries:
                         J = el_num.jones(0.0, 0.0, cur.wavelength)
                         cur = _apply_uniform_jones(cur, J)
+                    elif isinstance(el, JonesMask):
+                        J = el_num.jones(X, Y, cur.wavelength)
+                        cur = _apply_mask_value(cur, J)
                     elif isinstance(el, FieldMask):
                         m = el_num.mask(X, Y, cur.wavelength)
                         cur = _apply_mask_value(cur, m)
@@ -1640,7 +1691,7 @@ class FieldFamily(Family):
                 r_pos = r > 0.0
                 sqrt_r = xp.where(r_pos, xp.sqrt(xp.where(r_pos, r, 1.0)), 0.0)
                 return (
-                    replace(spec_state, psi=spec_state.psi * sqrt_r, domain="spectrum", frame=f_out),
+                    replace(spec_state, psi=-spec_state.psi * sqrt_r, domain="spectrum", frame=f_out),
                     Diagnostics(method="field.flat_reflect", valid=True),
                 )
 

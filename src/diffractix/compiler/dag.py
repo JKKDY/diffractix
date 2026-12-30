@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -133,6 +132,19 @@ def _frame_from_pos_and_normal(pos: np.ndarray, normal: np.ndarray, ref_y: np.nd
     )
 
 
+def _frame_has_variable_params(frame: Frame, bindings: dict[Any, Any]) -> bool:
+    roots = tuple(
+        v for v in (frame.x, frame.y, frame.z, frame.yaw, frame.pitch, frame.roll)
+        if isinstance(v, Node)
+    )
+    if not roots:
+        return False
+    return any(
+        isinstance(node, Parameter) and node.is_variable
+        for node in walk_ast(roots, bindings)
+    )
+
+
 def _solve_ray_intersection(
     f_a: Frame,
     f_b: Frame,
@@ -143,8 +155,14 @@ def _solve_ray_intersection(
     """Solve 3D closest-approach intersection between two incoming optical axes.
 
     Returns ``(t_a, t_b, p_meet, d_a, d_b)``. Raises ``SystemValidationError`` if
-    the axes are skew, parallel and offset, or intersect behind an incoming segment.
+    the axes are skew, parallel and offset, intersect behind an incoming segment,
+    or depend on variable ``Parameter``s.
     """
+    if _frame_has_variable_params(f_a, bindings) or _frame_has_variable_params(f_b, bindings):
+        raise SystemValidationError([
+            f"Combiner '{label}': cannot auto-solve 3D ray intersection when upstream "
+            "frame poses depend on variable Parameters. Specify explicit connection distances d=."
+        ])
     na = f_a.numeric(bindings)
     nb = f_b.numeric(bindings)
     p_a = np.asarray(na.position(), dtype=float)
@@ -222,6 +240,11 @@ def _resolve_placement_chain(
             if is_first:
                 if placement.frame is not None:
                     target_frame = placement.frame
+                    if _frame_has_variable_params(cur_frame, bindings) or _frame_has_variable_params(target_frame, bindings):
+                        raise SystemValidationError([
+                            f"Element '{leaf.label or type(leaf).__name__}': cannot compute static along-axis gap "
+                            "to explicit frame= when frame poses depend on variable Parameters."
+                        ])
                     # Compute along-axis gap if needed
                     cur_num = cur_frame.numeric(bindings)
                     tgt_num = target_frame.numeric(bindings)
@@ -325,8 +348,7 @@ def _compile_linear_chain(
         for leaf, f_in, f_out, n_in, n_out, p_idx, _ in leaves
     )
     cleaned = fuse_spaces_and_identities(atomic_nodes)
-    stub_resolved = SimpleNamespace(source=object.__new__(start_family.produces))
-    segments = partition_by_family(cleaned, stub_resolved, ctx, model=start_family, escalate=escalate)  # type: ignore[arg-type]
+    segments = partition_by_family(cleaned, start_family.produces, ctx, model=start_family, escalate=escalate)
     optimized = tuple(seg.family.optimize(seg, ctx) for seg in segments)
 
     compiled: list[tuple[CompiledStage, Any]] = []
@@ -427,13 +449,51 @@ def compile_graph_system(
             "use bs.reverse() for the return pass through the same physical BeamSplitter."
         ])
 
-    # 3. Collect bindings from all sources and elements
+    # 3. Collect bindings from all sources and validate all graph elements/composites
     bindings: dict[Any, Any] = {}
     for src in system.sources:
         for k, v in src.state.bindings.items():
-            bindings.setdefault(k, v)
+            if k in bindings:
+                existing = bindings[k]
+                if existing is not v:
+                    c_old = _concrete(existing, bindings)
+                    c_new = _concrete(v, src.state.bindings)
+                    if c_old is None or c_new is None or not np.isclose(c_old, c_new, rtol=1e-12, atol=1e-15):
+                        raise SystemValidationError([
+                            f"Conflicting binding for {k!r} across graph sources: {existing!r} vs {v!r}."
+                        ])
+            else:
+                bindings[k] = v
     for k, v in system._bindings.items():
         bindings[k] = v
+
+    validation_errors: list[str] = []
+    validated_ids: set[int] = set()
+
+    def _validate_obj(obj: Any) -> None:
+        if id(obj) in validated_ids:
+            return
+        validated_ids.add(id(obj))
+        if isinstance(obj, Segment):
+            for p in obj.placements:
+                _validate_obj(p.element)
+            return
+        if isinstance(obj, SourceNode):
+            _validate_obj(obj.state)
+            return
+        if hasattr(obj, "validate"):
+            try:
+                obj.validate()
+            except Exception as exc:
+                validation_errors.append(str(exc))
+        if isinstance(obj, CompositeElement):
+            for child in obj.elements:
+                _validate_obj(child)
+
+    for obj in nodes_by_id.values():
+        _validate_obj(obj)
+    if validation_errors:
+        raise SystemValidationError(validation_errors)
 
     # 4. Walk DAG in topological order to resolve exact 3D Frames & validate physical closure
     port_out_pose: dict[tuple[int, str], tuple[Frame, Node]] = {}
@@ -624,8 +684,33 @@ def compile_graph_system(
 
         if isinstance(obj, Segment):
             placements = obj.placements
-            if edge_in.d is not None:
-                placements = (Placement(element=Space(d=edge_in.d, label="_conn_gap")), *placements)
+            if edge_in.frame is not None:
+                if placements and any(
+                    v is not None for v in (placements[0].frame, placements[0].d, placements[0].z, placements[0].x, placements[0].angle)
+                ):
+                    raise SystemValidationError([
+                        f"Segment '{obj.label or 'Segment'}': connection frame= conflicts with pose on first element."
+                    ])
+                if placements:
+                    placements = (replace(placements[0], frame=edge_in.frame), *placements[1:])
+                else:
+                    f_start = edge_in.frame
+            else:
+                if edge_in.d is not None:
+                    placements = (Placement(element=Space(d=edge_in.d, label="_conn_gap")), *placements)
+                if edge_in.angle is not None:
+                    if placements and placements[0].frame is not None:
+                        raise SystemValidationError([
+                            f"Segment '{obj.label or 'Segment'}': connection angle= conflicts with explicit frame= on first element."
+                        ])
+                    f_start = Frame(
+                        x=f_start.x,
+                        y=f_start.y,
+                        z=f_start.z,
+                        yaw=f_start.yaw + edge_in.angle,
+                        pitch=f_start.pitch,
+                        roll=f_start.roll,
+                    )
         else:
             placements = (
                 Placement(
@@ -716,12 +801,37 @@ def compile_graph_system(
             fr_slots = rbs.frame_r.register_roots(ctx)
             compiled_bs[nid] = (obj, bs_slots, rbs.frame_t, ft_slots, rbs.frame_r, fr_slots, rbs.probe_index)
 
-            # Determine outgoing family (escalate to FieldFamily if combining mixed families or distinct coherence IDs)
+            # Determine outgoing family at combiner
             out_fam = in_fams[0]
             merged_coh = frozenset().union(*in_cohs)
-            if len(in_fams) == 2 and (in_fams[0] is not in_fams[1] or in_cohs[0] != in_cohs[1]):
+            if len(in_fams) == 2:
                 from diffractix.states.field import field_family
-                out_fam = field_family
+
+                needs_escalation = (in_fams[0] is not in_fams[1]) or (in_cohs[0] != in_cohs[1])
+                if needs_escalation:
+                    if not escalate:
+                        raise SystemValidationError([
+                            f"Combiner '{obj.label or 'BeamSplitter'}': combining mixed families "
+                            f"({in_fams[0].name!r}, {in_fams[1].name!r}) or distinct coherence groups "
+                            "requires escalate=True."
+                        ])
+                    for fam in in_fams:
+                        if not field_family.accepts_type(fam.produces):
+                            raise SystemValidationError([
+                                f"Combiner '{obj.label or 'BeamSplitter'}': cannot escalate family "
+                                f"'{fam.name}' (produces {fam.produces.__name__}) to FieldFamily."
+                            ])
+                    out_fam = field_family
+                elif (
+                    escalate
+                    and out_fam is not field_family
+                    and field_family.accepts_type(out_fam.produces)
+                    and out_edges.get(nid)
+                ):
+                    # When escalate=True, runtime combine_states may escalate mismatched
+                    # Gaussian/Modal parameters to Field; compile downstream with FieldFamily
+                    # so both Field and Gaussian/Modal outputs are accepted cleanly.
+                    out_fam = field_family
             node_out_family[(nid, "transmitted")] = out_fam
             node_out_family[(nid, "reflected")] = out_fam
             node_out_coherence[(nid, "transmitted")] = merged_coh
@@ -780,6 +890,8 @@ def compile_graph_system(
         tracer=tracer,
         bindings=bindings,
     )
+    if not constraint_program.parameter_indices.keys() <= optics_program.parameter_indices.keys():
+        raise ValueError("Constraints reference variable Parameters outside the optical model.")
 
     # 6. Build DAG executor closure
     sink_ids = [nid for nid in topo if not out_edges.get(nid)]
@@ -862,10 +974,14 @@ def compile_graph_system(
 
         final_state = last_state
         for sid in reversed(sink_ids):
-            cand = port_states.get((sid, "out")) or port_states.get((sid, "transmitted"))
-            if cand is not None:
-                final_state = cand
-                break
+            for port_name in ("out", "transmitted", "reflected"):
+                cand = port_states.get((sid, port_name))
+                if cand is not None:
+                    final_state = cand
+                    break
+            else:
+                continue
+            break
         assert primary_src_state is not None and final_state is not None
         return primary_src_state, final_state
 

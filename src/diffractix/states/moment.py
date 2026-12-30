@@ -24,6 +24,9 @@ from diffractix.kernels.abcd import (
     abcd_curved_mirror,
     abcd_free_space,
     abcd_oblique_interface,
+    incidence_geometry as _incidence_geometry,
+    rotate_2x2 as _rotate_2x2,
+    rotate_4x4 as _rotate_4x4,
 )
 from diffractix.simulation.info import CompiledStage
 from diffractix.states.family import Family
@@ -198,7 +201,8 @@ class MomentBeam(Beam):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Return a numerical copy of this beam with all expressions evaluated."""
         if getattr(type(self), "_is_numerical", False):
             return self
@@ -367,6 +371,11 @@ class MomentBeam(Beam):
             kwargs["frame"] = frame
         return cls(**kwargs)
 
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> MomentBeam:
+        """Scale beam power by ``|coeff|^2`` and optionally update ``frame``."""
+        power_scale = xp.real(coeff * xp.conj(coeff))
+        return replace(self, power=self.power * power_scale, frame=self.frame if frame_out is None else frame_out)
+
 
 # ---------------------------------------------------------------------------
 # MomentFamily
@@ -399,8 +408,6 @@ def _moment_step(
         s = None
         power_1 = power
     elif el.interface_branch == "t":
-        from diffractix.states.gaussian import _incidence_geometry, _rotate_2x2, _rotate_4x4
-
         surface = el_num.surface
         n1 = values[node_slots["n_in"]]
         n2 = n_out
@@ -414,8 +421,6 @@ def _moment_step(
         s = None
         power_1 = power
     elif el.interface_branch == "r":
-        from diffractix.states.gaussian import _incidence_geometry, _rotate_2x2, _rotate_4x4
-
         surface = el_num.surface
         refl = el_num.reflectivity
         C_surf = surface.curvature()

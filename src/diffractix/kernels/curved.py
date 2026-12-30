@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 from scipy.special import jv as _scipy_jv
 
-from diffractix.backend import current_backend, custom_vjp, require, xp
+from diffractix.backend import current_backend, custom_vjp, require, tracing_errors, xp
 from diffractix.kernels.fresnel import _outgoing_sqrt, bare_fresnel_cartesian
 from diffractix.kernels.nufft import nufft3d_type3, nufft3d_type3_adjoint, plan_nufft3d_type3
 from diffractix.kernels.observables import Z_VAC
@@ -898,7 +898,10 @@ def _eval_lpia_branch(
     if is_pol:
         comp_scale = np.array([1.0, 1.0, 1.0, z_vac, z_vac, z_vac], dtype=np.float64)
     else:
-        k_i_f = float(np.abs(np.asarray(k_i))) if current_backend() != "jax" else 1.0
+        try:
+            k_i_f = float(np.abs(np.asarray(k_i)))
+        except (*tracing_errors(), TypeError, ValueError):
+            k_i_f = 1.0
         comp_scale = np.array([1.0, 1.0 / max(k_i_f, 1e-30)], dtype=np.float64)
     comp_scale_xp = xp.asarray(comp_scale, dtype=xp.float64)
 
@@ -917,31 +920,25 @@ def _eval_lpia_branch(
         if not do_direct and pivots is not None:
             row_piv, col_piv = pivots[p]
         elif not do_direct:
-            if current_backend() == "jax":
-                try:
-                    w_mat_np = np.asarray(W_p_scaled, dtype=np.complex128).reshape(n_comp * m_s, m_k)
-                    row_piv, col_piv, converged = _pivoted_cur(w_mat_np, eff_tol, int(rank_cap))
-                    if not converged or len(row_piv) >= int(rank_cap):
-                        do_direct = True
-                except Exception:
-                    do_direct = True
-            else:
+            try:
                 w_mat_np = np.asarray(W_p_scaled, dtype=np.complex128).reshape(n_comp * m_s, m_k)
                 row_piv, col_piv, converged = _pivoted_cur(w_mat_np, eff_tol, int(rank_cap))
                 if not converged or len(row_piv) >= int(rank_cap):
                     do_direct = True
+            except (*tracing_errors(), TypeError, ValueError):
+                do_direct = True
 
         if not do_direct and row_piv is not None and col_piv is not None:
             W_flat = xp.reshape(W_p_scaled, (n_comp * m_s, m_k))
             r_idx = np.asarray(row_piv, dtype=np.int64)
             c_idx = np.asarray(col_piv, dtype=np.int64)
             U_core = W_flat[r_idx[:, None], c_idx[None, :]]
-            if current_backend() != "jax":
+            try:
                 cond_u = float(np.linalg.cond(np.asarray(U_core, dtype=np.complex128)))
                 conds.append(cond_u)
                 if not np.isfinite(cond_u) or cond_u > 1e10:
                     do_direct = True
-            else:
+            except (*tracing_errors(), TypeError, ValueError):
                 conds.append(float("nan"))
 
         if not do_direct and row_piv is not None and col_piv is not None:

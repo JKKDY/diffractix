@@ -284,3 +284,37 @@ def gaussian_field_2d(
     if jones is None:
         return scalar_field
     return xp.stack([jones[0] * scalar_field, jones[1] * scalar_field], axis=0)
+
+
+def incidence_geometry(rel: Any) -> tuple[Any, Any, Any, Any]:
+    """Return ``(cos_i, sin2_i, cos_phi, sin_phi)`` from ``RelativePose``."""
+    cos_i = xp.abs(rel.R[2, 2])
+    nx = rel.R[0, 2]
+    ny = rel.R[1, 2]
+    sin2_i = nx * nx + ny * ny
+    nonzero = sin2_i > 1e-30
+    sin_i = xp.where(nonzero, xp.sqrt(xp.where(nonzero, sin2_i, 1.0)), 1.0)
+    cos_phi = xp.where(nonzero, nx / sin_i, 1.0)
+    sin_phi = xp.where(nonzero, ny / sin_i, 0.0)
+    return cos_i, sin2_i, cos_phi, sin_phi
+
+
+def rotate_2x2(M_2x2: Any, cos_phi: Any, sin_phi: Any) -> Any:
+    """Compute ``R_2 @ M_2x2 @ R_2^T`` for 2D rotation ``R_2(phi)``."""
+    R2 = xp.stack([
+        xp.stack([cos_phi, -sin_phi]),
+        xp.stack([sin_phi, cos_phi]),
+    ])
+    return xp.dot(R2, xp.dot(M_2x2, R2.T))
+
+
+def rotate_4x4(M_4x4: Any, cos_phi: Any, sin_phi: Any) -> Any:
+    """Conjugate 4x4 ABCD matrix from ``(t, s)`` incidence plane back to ``(x, y)``."""
+    z = 0.0 * (cos_phi + sin_phi)
+    R4 = xp.stack([
+        xp.stack([cos_phi, -sin_phi, z, z]),
+        xp.stack([sin_phi, cos_phi, z, z]),
+        xp.stack([z, z, cos_phi, -sin_phi]),
+        xp.stack([z, z, sin_phi, cos_phi]),
+    ])
+    return xp.dot(R4, xp.dot(M_4x4, R4.T))

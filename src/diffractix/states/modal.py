@@ -23,6 +23,9 @@ from diffractix.kernels.abcd import (
     abcd_curved_mirror,
     abcd_free_space,
     abcd_oblique_interface,
+    incidence_geometry as _incidence_geometry,
+    rotate_2x2 as _rotate_2x2,
+    rotate_4x4 as _rotate_4x4,
 )
 from diffractix.kernels.modal import (
     convert_hg_to_lg,
@@ -161,6 +164,10 @@ class ModalBeam(Beam):
     opl: Node = 0.0
     jones: Any | None = None
 
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> ModalBeam:
+        """Scale modal coefficients by ``coeff`` and optionally update ``frame``."""
+        return replace(self, coeffs=self.coeffs * coeff, frame=self.frame if frame_out is None else frame_out)
+
     result_columns: ClassVar[tuple[str, ...]] = ("power", "beam_width")
 
     def __post_init__(self):
@@ -236,7 +243,8 @@ class ModalBeam(Beam):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Return a numerical copy of this beam with all expressions evaluated."""
         if getattr(type(self), "_is_numerical", False):
             return self
@@ -591,15 +599,26 @@ class ModalFamily(Family):
         return issubclass(state_cls, ModalLike)
 
     def supports(self, element: OpticalElement, ctx: Any) -> bool:
-        """Support probes, propagation, paraxial interfaces/mirrors, uniform ``JonesMask``, ``Paraxial4x4``, and ``FieldMask``."""
+        """Support probes, propagation, paraxial interfaces/mirrors, uniform ``JonesMask``, separable real ``Paraxial4x4``, and ``FieldMask``."""
         if is_identity_element(element) or element.is_propagation:
             return True
         if element.interface_branch in ("t", "r"):
             return bool(getattr(element, "surface", None) is not None and element.surface.is_paraxial_exact)  # type: ignore[attr-defined]
         if isinstance(element, JonesMask):
             return Symmetry.UNIFORM in element.symmetries
-        if isinstance(element, (Paraxial4x4, FieldMask)):
+        if isinstance(element, FieldMask):
             return True
+        if isinstance(element, Paraxial4x4):
+            try:
+                el_num = element.numeric(getattr(ctx, "bindings", None) or {})
+                n_val = 1.0
+                wl_val = 532e-9
+                M, s = el_num.paraxial_4x4(n_val, wl_val)
+                is_real, is_sep, _ = _classify_abcd(element, M, s)
+                return is_real and is_sep
+            except Exception:
+                sym = element.symmetries
+                return (Symmetry.ROTATIONAL in sym) or (Symmetry.SEPARABLE in sym)
         return False
 
     def optimize(self, segment: IRSegment, ctx: Any) -> IRSegment:
@@ -736,8 +755,6 @@ class ModalFamily(Family):
                     M = abcd_free_space(d)
                     opl = opl + n_out * d
                 elif el.interface_branch == "t":
-                    from diffractix.states.gaussian import _incidence_geometry, _rotate_2x2, _rotate_4x4
-
                     C_surf = el_num.surface.curvature()  # type: ignore[attr-defined]
                     n1 = values[atomic_slots["n_in"]]
                     n2 = values[atomic_slots["n_out"]]
@@ -748,8 +765,6 @@ class ModalFamily(Family):
                     M_ts = abcd_oblique_interface(n1, n2, C_ts, cos_theta_i=cos_i, sin2_theta_i=sin2_i)
                     M = _rotate_4x4(M_ts, cos_phi, sin_phi)
                 elif el.interface_branch == "r":
-                    from diffractix.states.gaussian import _incidence_geometry, _rotate_2x2, _rotate_4x4
-
                     C_surf = el_num.surface.curvature()  # type: ignore[attr-defined]
                     refl = el_num.reflectivity  # type: ignore[attr-defined]
                     frame_in = atomic.frame_in.with_values(atomic_slots["frame_in"], values)

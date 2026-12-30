@@ -54,6 +54,10 @@ class OpticalState(OpticalBase, ABC):
         """Spatial symmetry of this optical state."""
         return Symmetry.NONE
 
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> OpticalState:
+        """Scale this state by a complex field amplitude ``coeff`` (power by ``|coeff|^2``)."""
+        raise TypeError(f"Cannot scale optical state of type {type(self).__name__}.")
+
     def register_roots(self, ctx: Any) -> dict[str, Any]:
         """Register `frame` and all `Node` parameter roots on `ctx`."""
         def register_handle(handle: Any) -> int | None:
@@ -98,8 +102,9 @@ class OpticalState(OpticalBase, ABC):
         """Return the numerical version of this class: the same state with numeric values instead of graph expressions."""
         return _numerical_type(cls)
 
-    def numeric(self, bindings={}):
+    def numeric(self, bindings: dict[Any, Any] | None = None):
         """Return a numerical copy of this state, with every field evaluated now."""
+        bindings = {} if bindings is None else bindings
         constructor_fields = tuple(item for item in fields(self) if item.init)
         constructor_names = {item.name for item in constructor_fields}
         parameters = {

@@ -58,6 +58,15 @@ class FlatStackNode(IRNode):
     nodes: tuple[AtomicNode, ...] = ()
     label: str = ""
 
+    def register_roots(self, ctx: Any) -> dict[str, Any]:
+        return {
+            "n_in": ctx.add_root(self.n_in),
+            "n_out": ctx.add_root(self.n_out),
+            "layers": tuple((ctx.add_root(n_l), ctx.add_root(d_l)) for n_l, d_l in self.layers),
+            "frame_in": self.frame_in.register_roots(ctx),
+            "frame_out": self.frame_out.register_roots(ctx),
+        }
+
 
 @dataclass(frozen=True)
 class CompositeMaskNode(IRNode):
@@ -69,6 +78,13 @@ class CompositeMaskNode(IRNode):
     band_limited: bool = True
     symmetries: Symmetry = Symmetry.NONE
     label: str = ""
+
+    def register_roots(self, ctx: Any) -> dict[str, Any]:
+        return {
+            "elements": tuple(el.register_roots(ctx) for el in self.elements),
+            "frame": self.frame.register_roots(ctx),
+            "n": ctx.add_root(self.n),
+        }
 
 
 @dataclass(frozen=True)

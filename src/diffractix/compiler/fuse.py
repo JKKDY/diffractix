@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from diffractix.compiler.ir import AtomicNode, CompositeMaskNode, FlatStackNode, IRNode
-from diffractix.elements.protocols import FieldMask, _is_unset, is_identity_element
+from diffractix.elements.protocols import FieldMask, JonesMask, _is_unset, is_identity_element
 from diffractix.elements.space import Space
 from diffractix.geometry import Frame, Symmetry
 from diffractix.graph import InputNode, Literal, Node, Parameter
@@ -122,14 +122,14 @@ def fuse_spaces_and_identities(nodes: Sequence[IRNode]) -> tuple[IRNode, ...]:
 
 
 def fuse_masks(nodes: Sequence[IRNode]) -> tuple[IRNode, ...]:
-    """Merge unprobed adjacent ``FieldMask`` elements into ``CompositeMaskNode`` preserving ``m2 @ m1`` order."""
+    """Merge unprobed adjacent ``FieldMask``/``JonesMask`` elements into ``CompositeMaskNode`` preserving ``m2 @ m1`` order."""
     result: list[IRNode] = []
 
     def is_unprobed_mask(node: IRNode) -> bool:
         return (
             isinstance(node, AtomicNode)
             and node.probe_index is None
-            and isinstance(node.element, FieldMask)
+            and isinstance(node.element, (FieldMask, JonesMask))
             and _is_zero_length(node.element)
         )
 
@@ -155,7 +155,7 @@ def fuse_masks(nodes: Sequence[IRNode]) -> tuple[IRNode, ...]:
                 sym = Symmetry.UNIFORM
                 for el in elements:
                     sym = sym & el.symmetries
-                band_limited = all(el.band_limited for el in elements)  # type: ignore[attr-defined]
+                band_limited = all(getattr(el, "band_limited", True) for el in elements)
                 label = "+".join(item.label for item in run if item.label)
                 result.append(
                     CompositeMaskNode(
@@ -186,6 +186,7 @@ def collapse_flat_stacks(nodes: Sequence[IRNode]) -> tuple[IRNode, ...]:
             isinstance(node, AtomicNode)
             and node.probe_index is None
             and node.element.interface_branch == "t"
+            and not isinstance(node.element, (FieldMask, JonesMask))
             and getattr(node.element, "surface", None) is not None
             and node.element.surface.is_planar  # type: ignore[attr-defined]
         )

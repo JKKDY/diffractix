@@ -45,9 +45,6 @@ class Polarizer(OpticalElement):
         s = xp.sin(self.angle)
         return xp.stack([xp.stack([c * c, c * s]), xp.stack([c * s, s * s])])
 
-    def mask(self, x: Any, y: Any, wavelength: Any) -> Any:
-        return self.jones(x, y, wavelength)
-
 
 @dataclass(eq=False, kw_only=True)
 class Retarder(OpticalElement):
@@ -78,9 +75,6 @@ class Retarder(OpticalElement):
         phase = xp.exp(1j * self.retardance)
         D = xp.stack([xp.stack([o + 0.0j, z + 0.0j]), xp.stack([z + 0.0j, phase])])
         return xp.matmul(xp.matmul(R, D), R_inv)
-
-    def mask(self, x: Any, y: Any, wavelength: Any) -> Any:
-        return self.jones(x, y, wavelength)
 
 
 @dataclass(eq=False, kw_only=True)
@@ -124,6 +118,3 @@ class Jones(OpticalElement):
             xp.stack([self.j00, self.j01]),
             xp.stack([self.j10, self.j11]),
         ])
-
-    def mask(self, x: Any, y: Any, wavelength: Any) -> Any:
-        return self.jones(x, y, wavelength)

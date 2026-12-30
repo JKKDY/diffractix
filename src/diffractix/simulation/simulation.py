@@ -78,7 +78,7 @@ class Simulation:
         optics_program: Program,
         stages: Sequence[CompiledStage],
         optical_inputs: Sequence[SimulationInput],
-        bindings: Mapping[Any, Any] = {},
+        bindings: Mapping[Any, Any] | None = None,
         probe_frames: Sequence[tuple[Frame, FrameSlots, Frame, FrameSlots, ElementData]] = (),
         dag_runner: Any = None,
     ):
@@ -92,7 +92,7 @@ class Simulation:
         self._optical_inputs = tuple(optical_inputs)
         self._probe_frames = tuple(probe_frames)
         self._dag_runner = dag_runner
-        self.bindings = MappingProxyType(dict(bindings))
+        self.bindings = MappingProxyType(dict(bindings) if bindings is not None else {})
 
         self._execution_cache: dict[Any, Any] = {}
 

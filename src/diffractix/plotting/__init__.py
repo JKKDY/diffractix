@@ -1,6 +1,11 @@
-"""2D paraxial plotting; Matplotlib loads only when plot() is called."""
+"""Optical plotting utilities; Matplotlib loads lazily on first render call."""
 
-__all__ = ["plot"]
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+__all__ = ["plot", "plot_layout", "plot_field", "plot_spot", "plot_system"]
 
 
 def _pyplot():
@@ -16,40 +21,76 @@ def _pyplot():
     return plt
 
 
-def plot(result, ax=None, *, show_elements=True, show_axis=True):
-    """Plot a concrete 2D trace of a result.
-
-    Equivalent to :meth:`SimulationResult.plot`; only known homogeneous Spaces
-    are sampled between boundaries; see Notes.
+def plot(result: Any, ax: Any = None, *, show_elements: bool = True):
+    """Plot a 2D optical bench layout of a simulation result.
 
     Parameters
     ----------
     result : SimulationResult
-        The result to plot.
+        The simulation result to plot.
     ax : matplotlib.axes.Axes, optional
         Axes to draw on. Defaults to ``None``: a new figure and axes are created.
     show_elements : bool, optional
-        Whether to draw and label the elements. Defaults to ``True``.
-    show_axis : bool, optional
-        Whether to draw the optical axis. Defaults to ``True``.
+        Whether to draw and label optical elements. Defaults to ``True``.
 
     Returns
     -------
     tuple of (matplotlib.figure.Figure, matplotlib.axes.Axes)
-        Neither is shown or saved; call ``fig.savefig(...)`` or ``plt.show()``
-        yourself.
-
-    Raises
-    ------
-    ImportError
-        If Matplotlib cannot be imported.
-
-    Notes
-    -----
-    ``z`` is shown in metres, transverse quantities in millimetres. Supports
-    `Ray`, `RayBundle` and `GaussianBeam` results; a bundle shows up to 41 rays. A
-    thick element such as `GRIN` retains only its boundary states; the interior
-    is not sampled. General probing at an arbitrary z is not supported.
     """
-    from .matplotlib import plot as render
-    return render(result, ax=ax, show_elements=show_elements, show_axis=show_axis)
+    from .layout import plot_layout
+    return plot_layout(result, ax=ax, show_labels=show_elements)
+
+
+def plot_layout(
+    result: Any,
+    *,
+    ax: Any = None,
+    plane: str = "xz",
+    show_labels: bool = True,
+    show_beam: bool = True,
+    title: str | None = None,
+):
+    """Plot a 2D optical bench schematic in world ``xz`` or ``yz`` coordinates [mm]."""
+    from .layout import plot_layout as render
+    return render(
+        result,
+        ax=ax,
+        plane=plane,
+        show_labels=show_labels,
+        show_beam=show_beam,
+        title=title,
+    )
+
+
+def plot_field(
+    field: Any,
+    *,
+    ax: Any = None,
+    mode: str = "irradiance",
+    title: str | None = None,
+):
+    """Plot a 2D wave-optics ``Field`` (``irradiance``, ``amplitude``, or ``phase``)."""
+    from .field import plot_field as render
+    return render(field, ax=ax, mode=mode, title=title)
+
+
+def plot_spot(
+    state: Any,
+    *,
+    ax: Any = None,
+    title: str | None = None,
+):
+    """Plot a transverse focal spot diagram for ``RayBundle``, ``GaussianBeam``, ``Field``, or ``MomentBeam``."""
+    from .spot import plot_spot as render
+    return render(state, ax=ax, title=title)
+
+
+def plot_system(
+    result: Any,
+    *,
+    figsize: tuple[float, float] | None = None,
+    save_path: str | Path | None = None,
+):
+    """Render a 2-panel optical system dashboard (layout + final spot/field)."""
+    from .dashboard import plot_system as render
+    return render(result, figsize=figsize, save_path=save_path)

@@ -158,6 +158,10 @@ class Beamlets(Beam):
         object.__setattr__(self, "amplitudes", amplitudes)
         object.__setattr__(self, "opl", opl)
 
+    def scale(self, coeff: Any, *, frame_out: Frame | None = None) -> Beamlets:
+        """Scale beamlet complex amplitudes by ``coeff`` and optionally update ``frame``."""
+        return replace(self, amplitudes=self.amplitudes * coeff, frame=self.frame if frame_out is None else frame_out)
+
         if self.jones is not None:
             j_arr = np.asarray(self.jones, dtype=object)
             if j_arr.shape != (2,):
@@ -211,7 +215,8 @@ class Beamlets(Beam):
             label=self.label,
         )
 
-    def numeric(self, bindings: dict[Any, Any] = {}) -> Self:
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        bindings = {} if bindings is None else bindings
         """Return a numerical copy of this beamlets state with all expressions evaluated."""
         if getattr(type(self), "_is_numerical", False):
             return self
