@@ -165,7 +165,7 @@ def test_solver_dispatch_matrix_forwards_options(
     from diffractix.solver import solver as solver_module
 
     parameter = Parameter(1.0).variable(bounds=(0.0, 2.0))
-    solver = Solver(System(source=Ray(x=parameter, theta=0, n=1))).target(parameter - 1.0)
+    solver = Solver(System(source=Ray(x=parameter, dx=0, dz=1, n=1))).target(parameter - 1.0)
     received = {}
 
     def solve(problem, method=None, options=None):
@@ -800,7 +800,7 @@ print('lazy')
 def test_optimizer_can_be_selected_by_name(monkeypatch, name, function_name):
     from diffractix.solver import solver as solver_module
     parameter = Parameter(1.0).variable(bounds=(0.0, 2.0))
-    solver = Solver(System(source=Ray(x=parameter, theta=0, n=1))).target(parameter - 1.0)
+    solver = Solver(System(source=Ray(x=parameter, dx=0, dz=1, n=1))).target(parameter - 1.0)
     called = []
 
     def fake(problem, method=None, options=None):
@@ -814,7 +814,7 @@ def test_optimizer_can_be_selected_by_name(monkeypatch, name, function_name):
 
 def test_unknown_optimizer_is_rejected_with_the_choices_and_solve_is_keyword_only():
     parameter = Parameter(1.0).variable(bounds=(0.0, 2.0))
-    solver = Solver(System(source=Ray(x=parameter, theta=0, n=1))).target(parameter - 1.0)
+    solver = Solver(System(source=Ray(x=parameter, dx=0, dz=1, n=1))).target(parameter - 1.0)
     with pytest.raises(ValueError, match="'scipy', 'ipopt', 'nlopt'|choose one of"):
         solver.solve(optimizer="gradient-descent")
     with pytest.raises(TypeError):

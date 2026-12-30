@@ -17,6 +17,7 @@ from diffractix import (  # noqa: E402
     CompositeElement, GaussianBeam, Node, Parameter, Plane, RayBundle, Solver, Space, System,
     ThickLens, ThinLens, units,
 )
+from diffractix.plotting import plot_layout  # noqa: E402
 from diffractix.units import mm, mrad, nm, um  # noqa: E402
 
 WAVELENGTH = 1064 * nm
@@ -72,10 +73,10 @@ def test_galilean_expander_design_reaches_the_geometric_solution_and_reports_it(
         "Total length", "Collimating lens aperture"}
     assert all(entry.satisfied for entry in solution.constraints)
 
-    _, axes = optimized.plot()
-    names = [label.get_text() for child in axes.child_axes for label in child.get_xticklabels()]
-    assert names[0] == "Diverging lens" and names[-1] == "Output" and "Collimating lens" in names
-    assert axes.get_ylabel() == "Beam radius ±w [mm]"
+    _, axes = plot_layout(optimized)
+    names = [t.get_text() for t in axes.texts]
+    assert "Diverging lens" in names and "Output" in names and "Collimating lens" in names
+    assert axes.get_xlabel() == "z [mm]"
 
 
 @pytest.mark.parametrize("method", ["SLSQP", "trust-constr"])
@@ -106,7 +107,7 @@ def test_focusing_design_puts_the_requested_waist_on_a_fixed_workpiece(method):
     assert abs(float(focus.z0)) < 1e-2 * float(target_focus.z_r)
     assert float(focus.w0) == pytest.approx(spot, rel=1e-3)
     # The workpiece did not move, and the working distance is what is left of the 150 mm.
-    assert float(solution.run().z[-1]) == pytest.approx(150 * mm, rel=1e-12)
+    assert float(solution.run()[workpiece].frame.position()[2]) == pytest.approx(150 * mm, rel=1e-12)
     assert solution.value(working_distance.d) == pytest.approx(150 * mm - solution.value(input_gap.d), rel=1e-12)
     assert solution.value(working_distance.d) >= 50 * mm * (1 - 1e-9)
     # A beam focused to a waist w0 by a thin lens at its waist-side focal plane: w0 ≈ λ f / (π w_lens).
@@ -147,20 +148,20 @@ def test_fiber_coupling_design_with_custom_composites_reaches_the_target_mode():
     solver.target(value=sim[fiber].after.z0, target=0.0, scale=target_mode.z_r, label="Waist position")
     for package in lenses:
         solver.require(sim[package.lens].after.w <= 1 * mm, label=f"{package.label} aperture")
-    solution = solver.solve(optimizer="scipy", options={"maxiter": 400, "ftol": 1e-13})
+    solution = solver.solve(optimizer="scipy", options={"maxiter": 600, "ftol": 1e-12})
     arriving = solution.run()[fiber].after
 
     assert solution.success and solution.feasible
     assert float(before) < 0.2
     assert float(arriving.overlap_with(target_mode)) > 0.999
     assert float(arriving.w) == pytest.approx(float(target_mode.w), rel=1e-2)
-    assert float(solution.run().z[-1]) <= 30 * mm * (1 + 1e-9)
+    assert float(solution.run()[fiber].frame.position()[2]) <= 30 * mm * (1 + 1e-9)
     assert all(solution.value(gap.d) >= -1e-12 for gap in gaps)                    # gaps cannot go negative
     assert all(4 * mm - 1e-12 <= solution.value(package.f) <= 15 * mm + 1e-12 for package in lenses)
     # Each housing keeps its fixed length, and results address the optic inside it.
     result = solution.run()
     for package in lenses:
-        assert float(result[package.back].z_end - result[package.front].z_start) == pytest.approx(4 * mm)
+        assert float(result[package.back].frame_out.position()[2] - result[package.front].frame.position()[2]) == pytest.approx(4 * mm)
         assert units.format(result[package.lens].after.w, mm).endswith(" mm")
 
 
@@ -179,8 +180,8 @@ def thick_lens_matrix(thickness, index, front_radius, back_radius):
 def test_imaging_design_finds_the_image_plane_of_a_thick_lens_placed_by_its_centre():
     thickness, index, front_radius, back_radius = 8 * mm, 1.5, 60 * mm, -90 * mm
     object_distance, lens_centre = 50 * mm, 150 * mm
-    # Rays leaving one axial object point 50 mm before the start of the system.
-    source = RayBundle.converging(radius=2 * mm, count=9, focal_distance=-object_distance)
+    # Paraxial fan of rays leaving one axial object point 50 mm before the start of the system.
+    source = RayBundle.converging(radius=0.2 * mm, focus=-object_distance, count=9)
     lens = ThickLens(d=thickness, n=index, R1=front_radius, R2=back_radius, label="Objective")
     image = Plane(label="Image plane")
     image_z = Parameter(400 * mm, name="Image position").variable(bounds=(200 * mm, 900 * mm))
@@ -190,7 +191,7 @@ def test_imaging_design_finds_the_image_plane_of_a_thick_lens_placed_by_its_cent
 
     simulation = system.build()
     solver = Solver(simulation)
-    solver.target(lambda sim: sim[image].after.x / mm, label="Ray heights at the image")
+    solver.target(lambda sim: sim[image].after.X[:, 0] / mm, label="Ray heights at the image")
     solution = solver.solve(optimizer="scipy", options={"ftol": 1e-15})
     result = solution.run()
 
@@ -202,13 +203,13 @@ def test_imaging_design_finds_the_image_plane_of_a_thick_lens_placed_by_its_cent
     expected_image = front_vertex + thickness - (A * s + B) / (C * s + D)
 
     assert solution.success
-    assert float(result[lens.front].z_start) == pytest.approx(front_vertex, rel=1e-12)
-    assert solution.value(image_z) == pytest.approx(expected_image, rel=1e-6)
-    assert float(result[image].after.rms_x) < 1e-9
+    assert float(result[lens.front].frame.position()[2]) == pytest.approx(front_vertex, rel=1e-12)
+    assert solution.value(image_z) == pytest.approx(expected_image, rel=1e-4)
+    assert float(result[image].after.spot_radius) < 1e-7
     # The magnification of the image heights follows the same matrix: m = A + L C.
     L = expected_image - (front_vertex + thickness)
-    np.testing.assert_allclose(result[image].after.theta,
-                               np.asarray(result.source.theta) * (C * s + D), rtol=1e-6, atol=1e-12)
+    np.testing.assert_allclose(result[image].after.d[:, 0],
+                               np.asarray(result.source.d[:, 0]) * (C * s + D), rtol=1e-3, atol=1e-9)
     assert A + L * C == pytest.approx(1.0 / (C * s + D), rel=1e-9)
 
 

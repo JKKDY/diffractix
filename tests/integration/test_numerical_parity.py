@@ -42,6 +42,6 @@ def test_backend_parity_and_independent_physical_expectations(pair, group):
                 [waist*np.sqrt(1+(z/rayleigh)**2), z, rayleigh], rtol=1e-12)
         else:
             assert values[group]["success"] and values[group]["feasible"]
-            np.testing.assert_allclose(values[group]["x"], [0.002], atol=1e-9)
+            np.testing.assert_allclose(values[group]["x"], [0.003 - 0.1 * np.tan(0.01)], atol=1e-9)
             assert values[group]["final_x"] == pytest.approx(0.003, abs=1e-9)
             assert values[group]["cost"] < 1e-12

@@ -51,52 +51,77 @@ def test_whole_solver_callbacks_jit_and_nested_derivatives(monkeypatch):
 
 
 def test_gaussian_curvature_factories_are_traceable_at_waist():
+    cls = GaussianBeam.numerical_type()
+
     def curvature(t):
-        beam = GaussianBeam.numerical_type()(q=t[0] + 1j, wavelength=1e-6, n=1.0)
+        q = t[0] + 1j
+        inv_q = 1.0 / q
+        Q_inv = xp.stack([xp.stack([inv_q, 0.0 + 0.0j]), xp.stack([0.0 + 0.0j, inv_q])])
+        log_a = -1j * xp.arctan2(t[0], 1.0)
+        beam = cls(Q_inv=Q_inv, log_a=log_a, wavelength=1e-6, n=1.0)
         return xp.stack((beam.w, beam.gouy_phase))
     theta = xp.array([0.0])
     for derivative in (jacobian(curvature), hessian(lambda t: xp.sum(curvature(t)**2))):
         actual = jit(derivative)(theta)
         assert np.all(np.isfinite(actual))
         np.testing.assert_allclose(actual, derivative(theta), rtol=1e-12, atol=1e-12)
-    for radius in (np.inf, 0.2, -0.2):
-        value = jit(lambda r: GaussianBeam.numerical_type().from_w_and_R(0.001, r, 1e-6).w)(radius)
+    assert GaussianBeam.from_w_and_R(0.001, np.inf, 1e-6).numeric().w == pytest.approx(0.001)
+    for radius in (0.2, -0.2):
+        r_param = Parameter(radius).variable()
+        sim = System(source=GaussianBeam.from_w_and_R(0.001, r_param, 1e-6)).build()
+        value = jit(lambda r: sim.run(xp.reshape(r, (1,))).source.w)(radius)
         assert value == pytest.approx(0.001)
 
 
 def test_gaussian_concrete_domain_validation_remains_active():
-    first = GaussianBeam(q=1j, wavelength=1e-6, n=1.0).numeric()
+    first = GaussianBeam.from_q(1j, wavelength=1e-6, n=1.0).numeric()
     with pytest.raises(ValueError, match='media'):
-        first.overlap_with(GaussianBeam(q=1j, wavelength=1e-6, n=1.5).numeric())
+        first.overlap_with(GaussianBeam.from_q(1j, wavelength=1e-6, n=1.5).numeric())
     with pytest.raises(ValueError, match='wavelength'):
-        first.overlap_with(GaussianBeam(q=1j, wavelength=2e-6, n=1.0).numeric())
-    with pytest.raises(ValueError, match='Invalid q'):
-        GaussianBeam.w_R_from_q(-1j, 1e-6, 1.0)
+        first.overlap_with(GaussianBeam.from_q(1j, wavelength=2e-6, n=1.0).numeric())
+    with pytest.raises(ValueError, match='Invalid q-parameter'):
+        GaussianBeam.from_q(-1j, 1e-6, 1.0)
 
 
 @pytest.mark.parametrize('kind', ['ray', 'bundle', 'custom'])
 def test_jit_propagation_preserves_python_and_custom_states(kind):
     from dataclasses import dataclass
-    from diffractix import ABCD, Ray, RayBundle
-    from diffractix import ParaxialState
+    from diffractix import OpticalState, Ray, RayBundle, families
+    from diffractix.states.protocols import RayState
 
-    @dataclass
-    class CustomState(ParaxialState):
+    @dataclass(eq=False, kw_only=True)
+    class CustomState(OpticalState):
         x: object
         theta: object
+        native_family = families.ray
 
-        def propagate(self, A, B, C, D, n):
-            return CustomState(A*self.x + B*self.theta, C*self.x + D*self.theta)
+        def ray_state(self):
+            sin_t = xp.sin(self.theta)
+            cos_t = xp.cos(self.theta)
+            return RayState(
+                X=xp.stack([1.0 * self.x, 0.0 * self.x, 0.0 * self.x])[None, :],
+                d=xp.stack([sin_t, 0.0 * sin_t, cos_t])[None, :],
+                opl=xp.array([0.0]),
+                power=xp.array([1.0]),
+            )
 
-    source = (Ray(x=0.001, theta=0.02) if kind == 'ray' else
-              RayBundle(x=np.array([0.001, 0.002]), theta=np.array([0.02, -0.01]))
-              if kind == 'bundle' else CustomState(0.001, 0.02))
+    if kind == 'ray':
+        source = Ray.from_angle(x=0.001, theta=0.02)
+    elif kind == 'bundle':
+        X = xp.array([[0.001, 0.0, 0.0], [0.002, 0.0, 0.0]])
+        d = xp.array([[np.sin(0.02), 0.0, np.cos(0.02)], [np.sin(-0.01), 0.0, np.cos(-0.01)]])
+        source = RayBundle(X=X, d=d)
+    else:
+        source = CustomState(x=0.001, theta=0.02)
+
     distance = Parameter(0.03).variable()
-    simulation = System(ABCD(A=1, B=distance, C=0, D=1), source=source).build()
+    simulation = System(Space(d=distance), source=source).build()
 
     def values(theta):
-        result = simulation.run(theta)
-        return xp.stack((result.final.x, result.final.theta))
+        final = simulation.run(theta).final
+        if kind == 'bundle':
+            return xp.stack((final.X[:, 0], xp.arctan2(final.d[:, 0], final.d[:, 2])))
+        return xp.stack((final.x, final.theta))
 
     theta = xp.array([0.03])
     for function in (values, jacobian(values), hessian(lambda t: xp.sum(values(t)**2))):

@@ -285,7 +285,17 @@ def custom_vjp(
     NotImplementedError
         Under the CasADi backend, which does not support custom VJPs.
     """
-    return _get_backend().custom_vjp(fun, fwd, bwd)
+    cache: dict[str, Callable[..., Any]] = {}
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        backend = _get_backend()
+        impl = cache.get(backend.name)
+        if impl is None:
+            impl = backend.custom_vjp(fun, fwd, bwd)
+            cache[backend.name] = impl
+        return impl(*args, **kwargs)
+
+    return wrapped
 
 
 def tracing_errors() -> tuple[type[BaseException], ...]:

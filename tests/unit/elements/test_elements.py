@@ -1,119 +1,130 @@
-import pytest
-import numpy as np
+import copy
+import math
 
+import numpy as np
+import pytest
+
+from diffractix import Symmetry
+from diffractix.compiler import CompileContext
 from diffractix.elements import (
-    ThinLens,
-    Space,
-    Mirror,
-    Interface,
-    Plane,
     ABCD,
+    GRIN,
+    Aperture,
+    FieldMask,
     GaussianAperture,
-    GRIN
+    Interface,
+    Mirror,
+    Paraxial2x2,
+    Paraxial4x4,
+    PhaseGradient,
+    Plane,
+    Space,
+    ThinLens,
 )
+from diffractix.geometry import PlaneSurface, Sphere
 from diffractix.graph import (
-    Node,
-    Literal,
-    Parameter,
     InputNode,
+    Parameter,
     Symbol,
-    Comparison,
-    Relation,
     compile_graph,
 )
+from diffractix.solver.constraint import Constraint
 
 
-def as_node(value):
-    """Normalize a declarative scalar into an AST node."""
-    return value if isinstance(value, Node) else Literal(value)
-
-
-def evaluate_matrix(element, context=None):
-    """Compile and evaluate an element's declarative ABCD matrix."""
-    roots = [
-        as_node(value)
-        for row in element.matrix
-        for value in row
-    ]
-
-    compiled = compile_graph(roots, {} if context is None else context)
-    # Standalone matrices here use fixed declarations; variable cases below
-    # supply their theta explicitly.
-    values = compiled.evaluate(())
-
-    return np.asarray(values).reshape(2, 2)
-
-
-# The parameter whose zero makes each powered element singular.
-POWERED = {
-    "thin lens f": lambda value: ThinLens(f=value),
-    "mirror R": lambda value: Mirror(R=value),
-    "interface R": lambda value: Interface(n1=1.0, n2=1.5, R=value),
-}
+def evaluate_matrix(element, bindings=None, n=1.0, wavelength=1064e-9):
+    """Evaluate an element's 2x2 Paraxial2x2 transfer matrix numerically."""
+    num = element.numeric(bindings=bindings or {})
+    a, b, c, d = num.paraxial_2x2(n, wavelength)
+    return np.asarray([[a, b], [c, d]])
 
 
 # ----------------------------
 # VALIDATION AND DOMAIN LIMITS
 # ----------------------------
-@pytest.mark.parametrize("make", POWERED.values(), ids=POWERED)
 @pytest.mark.parametrize("value", (0.5, -0.5, np.inf, -np.inf))
-def test_build_validation_accepts_any_nonzero_focal_length_or_radius(make, value):
-    make(value).validate()
+def test_thin_lens_validation_accepts_any_nonzero_focal_length(value):
+    ThinLens(f=value).validate()
 
 
-@pytest.mark.parametrize("make", POWERED.values(), ids=POWERED)
 @pytest.mark.parametrize("zero", [0.0, -0.0, 0], ids=["0.0", "-0.0", "0"])
-def test_build_validation_rejects_a_zero_focal_length_or_radius(make, zero):
+def test_thin_lens_validation_rejects_zero_focal_length(zero):
     with pytest.raises(ValueError, match="must not be zero"):
-        make(zero).validate()
+        ThinLens(f=zero).validate()
 
 
-@pytest.mark.parametrize("make", POWERED.values(), ids=POWERED)
-def test_build_validation_checks_the_current_value_of_variables_and_expressions(make):
+def test_thin_lens_validation_checks_current_value_of_variables_and_expressions():
     variable = Parameter(0.0).variable()
     with pytest.raises(ValueError, match="must not be zero"):
-        make(variable).validate()
+        ThinLens(f=variable).validate()
     with pytest.raises(ValueError, match="must not be zero"):
-        make(2 * variable).validate()
+        ThinLens(f=2 * variable).validate()
     variable.value = 0.2
-    make(variable).validate()
+    ThinLens(f=variable).validate()
 
 
-@pytest.mark.parametrize("make", POWERED.values(), ids=POWERED)
-def test_build_validation_defers_values_that_are_only_known_at_build(make):
-    make(Symbol("bound when the system is built")).validate()
+def test_thin_lens_validation_defers_values_only_known_at_build():
+    ThinLens(f=Symbol("bound when the system is built")).validate()
 
 
 @pytest.mark.parametrize("make, expected", [
-    pytest.param(lambda: Space(d=0.1), [("d", Relation.GE)], id="space"),
-    pytest.param(lambda: Space(d=0.1, n=1.5), [("n", Relation.GT), ("d", Relation.GE)], id="space-in-medium"),
-    pytest.param(lambda: Interface(n1=1.0, n2=1.5), [("n1", Relation.GT), ("n2", Relation.GT)], id="interface"),
-    pytest.param(lambda: ABCD(d=0.1), [("d", Relation.GE)], id="abcd"),
-    pytest.param(lambda: GaussianAperture(a=1e-3), [("a", Relation.GT)], id="aperture"),
+    pytest.param(lambda: Space(d=0.1), [("d", 0.0, math.inf)], id="space"),
+    pytest.param(
+        lambda: Space(d=0.1, n=1.5),
+        [("d", 0.0, math.inf), ("n", math.nextafter(0.0, math.inf), math.inf)],
+        id="space-in-medium",
+    ),
+    pytest.param(
+        lambda: Interface(n1=1.0, n2=1.5),
+        [
+            ("n1", math.nextafter(0.0, math.inf), math.inf),
+            ("n2", math.nextafter(0.0, math.inf), math.inf),
+        ],
+        id="interface",
+    ),
+    pytest.param(lambda: ABCD(d=0.1), [("d", 0.0, math.inf)], id="abcd"),
+    pytest.param(
+        lambda: GaussianAperture(a=1e-3),
+        [("a", math.nextafter(0.0, math.inf), math.inf)],
+        id="aperture",
+    ),
+    pytest.param(
+        lambda: Mirror(R=0.5),
+        [("reflectivity", 0.0, math.inf), ("reflectivity", -math.inf, 1.0)],
+        id="mirror",
+    ),
 ])
 def test_elements_declare_the_physical_domain_of_their_parameters(make, expected):
-    """Lengths are non-negative; indices and aperture radii are strictly positive."""
+    """Lengths and reflectivities are bounded; indices and aperture radii are strictly positive."""
     element = make()
 
     assert len(element.constraints) == len(expected)
-    for constraint, (name, relation) in zip(element.constraints, expected):
-        assert isinstance(constraint, Comparison)
-        assert constraint.relation is relation
-        assert constraint.left is getattr(element, name)
-        assert isinstance(constraint.right, Literal) and constraint.right.value == 0
+    for constraint, (name, lower, upper) in zip(element.constraints, expected):
+        assert isinstance(constraint, Constraint)
+        assert constraint.quantity is getattr(element, name)
+        assert constraint.lower_bound == lower
+        assert constraint.upper_bound == upper
 
 
-@pytest.mark.parametrize("make, name, relation, position", [
-    pytest.param(lambda: ABCD(d=0.1, n=1.5), "n", Relation.GT, 0, id="abcd-index"),
-    pytest.param(lambda: GRIN(d=0.02, g=10.0, n=1.5), "d", Relation.GE, 0, id="grin-length"),
-    pytest.param(lambda: GRIN(d=0.02, g=10.0, n=1.5), "n", Relation.GT, -1, id="grin-index"),
+@pytest.mark.parametrize("make, name, lower, position", [
+    pytest.param(lambda: ABCD(d=0.1, n=1.5), "n", math.nextafter(0.0, math.inf), -1, id="abcd-index"),
+    pytest.param(lambda: GRIN(d=0.02, g=10.0, n=1.5), "d", 0.0, 0, id="grin-length"),
+    pytest.param(lambda: GRIN(d=0.02, g=10.0, n=1.5), "g", 0.0, 1, id="grin-gradient"),
+    pytest.param(
+        lambda: GRIN(d=0.02, g=10.0, n=1.5),
+        "n",
+        math.nextafter(0.0, math.inf),
+        -1,
+        id="grin-index",
+    ),
 ])
-def test_thick_elements_in_a_medium_bound_their_length_and_index(make, name, relation, position):
+def test_thick_elements_in_a_medium_bound_their_length_and_index(make, name, lower, position):
     element = make()
     constraint = element.constraints[position]
 
-    assert constraint.relation is relation
-    assert constraint.left is getattr(element, name)
+    assert isinstance(constraint, Constraint)
+    assert constraint.quantity is getattr(element, name)
+    assert constraint.lower_bound == lower
+    assert constraint.upper_bound == math.inf
 
 
 # ---------
@@ -130,6 +141,9 @@ def test_thin_lens_declaration():
 
     assert lens.element_length == 0.0
     assert lens.refractive_index is None
+    assert lens.band_limited is True
+    assert lens.symmetries == (Symmetry.ROTATIONAL | Symmetry.SEPARABLE)
+    assert isinstance(lens, (Paraxial2x2, Paraxial4x4, FieldMask, PhaseGradient))
 
 
 def test_thin_lens_matrix():
@@ -146,17 +160,27 @@ def test_thin_lens_matrix():
             expected,
         )
 
+        m4, s4 = lens.numeric().paraxial_4x4(1.0, 1064e-9)
+        np.testing.assert_allclose(np.asarray(s4), np.zeros(4))
+        np.testing.assert_allclose(
+            np.asarray(m4),
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0 / f, 0.0, 1.0, 0.0],
+                [0.0, -1.0 / f, 0.0, 1.0],
+            ],
+        )
+
 
 def test_thin_lens_matrix_tracks_input_handle():
-    """
-    Matrix expressions should retain the stable input handle until compilation.
-    """
+    """Paraxial expressions should retain the stable input handle until compilation."""
     lens = ThinLens(f=0.1)
-    matrix = lens.matrix
+    _, _, c, _ = lens.paraxial_2x2(1.0, 1064e-9)
 
     lens.f = 0.2
 
-    assert matrix[1][0].value == -5.0
+    assert c.value == -5.0
 
 
 # -----
@@ -173,7 +197,11 @@ def test_space_declaration():
     assert space.n.value == 1.5
 
     assert space.element_length is space.d
+    assert space.medium_in is space.n
+    assert space.medium_out is space.n
     assert space.refractive_index is space.n
+    assert space.is_propagation is True
+    assert space.symmetries is Symmetry.UNIFORM
 
 
 def test_space_matrix():
@@ -196,7 +224,9 @@ def test_space_can_request_refractive_index_inheritance():
 
     assert isinstance(space.n, InputNode)
     assert space.n.node is None
-    assert space.refractive_index is space.n
+    assert space.medium_in is None
+    assert space.medium_out is None
+    assert space.refractive_index is None
 
 
 def test_space_refractive_index_does_not_affect_matrix():
@@ -215,10 +245,21 @@ def test_space_refractive_index_does_not_affect_matrix():
 def test_mirror_declaration():
     mirror = Mirror(R=0.5, label="M1")
 
-    assert mirror.parameter_names == ("R",)
+    assert mirror.parameter_names == ("R", "reflectivity")
     assert mirror.R.value == 0.5
+    assert mirror.reflectivity.value == 1.0
     assert mirror.element_length == 0.0
     assert mirror.refractive_index is None
+    assert mirror.interface_branch == "r"
+    assert mirror.reflects_axis is True
+    assert isinstance(mirror.surface, Sphere)
+    assert mirror.surface.R.value == -0.5
+
+    flat = Mirror()
+    assert isinstance(flat.surface, PlaneSurface)
+
+    with pytest.raises(ValueError, match="either R or surface"):
+        Mirror(R=0.5, surface=PlaneSurface())
 
 
 def test_mirror_matrix():
@@ -235,6 +276,8 @@ def test_mirror_matrix():
             expected,
         )
 
+    np.testing.assert_allclose(evaluate_matrix(Mirror()), np.eye(2))
+
 
 # ---------
 # INTERFACE
@@ -249,7 +292,17 @@ def test_interface_declaration():
 
     assert interface.parameter_names == ("n1", "n2", "R")
     assert interface.element_length == 0.0
+    assert interface.medium_in is interface.n1
+    assert interface.medium_out is interface.n2
     assert interface.refractive_index is interface.n2
+    assert interface.interface_branch == "t"
+    assert isinstance(interface.surface, Sphere)
+
+    flat = Interface(n1=1.0, n2=1.5)
+    assert isinstance(flat.surface, PlaneSurface)
+
+    with pytest.raises(ValueError, match="either R or surface"):
+        Interface(n1=1.0, n2=1.5, R=0.1, surface=PlaneSurface())
 
 
 def test_interface_matrix():
@@ -277,16 +330,13 @@ def test_interface_matrix():
 
 
 def test_flat_interface_has_zero_power():
-    interface = Interface(
-        n1=1.0,
-        n2=1.5,
-        R=np.inf,
-    )
-
-    matrix = evaluate_matrix(interface)
-
-    assert matrix[1, 0] == 0.0
-    assert matrix[1, 1] == 1.0 / 1.5
+    for interface in (
+        Interface(n1=1.0, n2=1.5),
+        Interface(n1=1.0, n2=1.5, R=np.inf),
+    ):
+        matrix = evaluate_matrix(interface)
+        assert matrix[1, 0] == 0.0
+        assert matrix[1, 1] == 1.0 / 1.5
 
 
 @pytest.mark.parametrize("radius", [np.inf, -np.inf, 0.1, -0.1])
@@ -296,9 +346,16 @@ def test_interface_index_derivatives_match_analytical_refraction(radius):
 
     n1, n2 = Parameter(1.0).variable(), Parameter(1.5).variable()
     interface = Interface(n1=n1, n2=n2, R=radius)
-    graph = compile_graph(interface.matrix[1])
+    ctx = CompileContext()
+    slots = interface.register_roots(ctx)
+    graph = compile_graph(ctx.roots)
     assert graph.parameter_indices == {id(n1): 0, id(n2): 1}
-    evaluate = lambda theta: xp.stack(graph.evaluate(theta))
+
+    def evaluate(theta):
+        num = interface.with_values(slots, graph.evaluate(theta))
+        _, _, C, D = num.paraxial_2x2(1.0, 1064e-9)
+        return xp.stack([C, D])
+
     curvature = 1 / radius
     for first, second in ((1.0, 1.5), (1.4, 1.1)):
         theta = xp.array([first, second])
@@ -320,8 +377,15 @@ def test_curved_interface_retains_radius_derivatives(radius):
     from diffractix.backend import grad, hessian, jit
 
     interface = Interface(n1=1.0, n2=1.5, R=Parameter(radius).variable())
-    graph = compile_graph([interface.matrix[1][0]])
-    evaluate = lambda theta: graph.evaluate(theta)[0]
+    ctx = CompileContext()
+    slots = interface.register_roots(ctx)
+    graph = compile_graph(ctx.roots)
+
+    def evaluate(theta):
+        num = interface.with_values(slots, graph.evaluate(theta))
+        _, _, C, _ = num.paraxial_2x2(1.0, 1064e-9)
+        return C
+
     power_factor = (1.0 - 1.5) / 1.5
     for function in (grad(evaluate), jit(grad(evaluate))):
         np.testing.assert_allclose(function(np.array([radius])), [-power_factor / radius**2], rtol=1e-12)
@@ -329,9 +393,9 @@ def test_curved_interface_retains_radius_derivatives(radius):
         np.testing.assert_allclose(function(np.array([radius])), [[2 * power_factor / radius**3]], rtol=1e-12)
 
 
-# ----------
+# ----
 # ABCD
-# ----------
+# ----
 def test_abcd_declaration():
     element = ABCD(
         A=2.0,
@@ -356,6 +420,7 @@ def test_abcd_declaration():
     assert element.D.value == 0.5
 
     assert element.element_length is element.d
+    assert element.medium_out is element.n
     assert element.refractive_index is element.n
 
 
@@ -367,12 +432,12 @@ def test_abcd_matrix_is_declarative():
         D=1.0,
     )
 
-    matrix = element.matrix
+    a, b, c, d = element.paraxial_2x2(1.0, 1064e-9)
 
-    assert matrix[0][0] is element.A
-    assert matrix[0][1] is element.B
-    assert matrix[1][0] is element.C
-    assert matrix[1][1] is element.D
+    assert a is element.A
+    assert b is element.B
+    assert c is element.C
+    assert d is element.D
 
     np.testing.assert_allclose(
         evaluate_matrix(element),
@@ -398,7 +463,7 @@ def test_abcd_matrix_override():
         ABCD.from_matrix(np.eye(3))
 
 
-def test_abcd_matrix_setter_preserves_handles():
+def test_abcd_coefficient_reassignment_preserves_handles():
     element = ABCD()
 
     handles = (
@@ -408,10 +473,10 @@ def test_abcd_matrix_setter_preserves_handles():
         element.D,
     )
 
-    element.matrix = np.array([
-        [2.0, 3.0],
-        [4.0, 5.0],
-    ])
+    element.A = 2.0
+    element.B = 3.0
+    element.C = 4.0
+    element.D = 5.0
 
     assert element.A is handles[0]
     assert element.B is handles[1]
@@ -429,7 +494,8 @@ def test_abcd_can_request_refractive_index_inheritance():
 
     assert isinstance(element.n, InputNode)
     assert element.n.node is None
-    assert element.refractive_index is element.n
+    assert element.medium_out is None
+    assert element.refractive_index is None
 
 
 def test_abcd_explicit_refractive_index():
@@ -455,21 +521,25 @@ def test_abcd_refractive_index_can_be_context_dependent():
     np.testing.assert_allclose(result, [1.5])
 
 
-# -----------------
-# GAUSSIAN APERTURE
-# -----------------
+@pytest.mark.parametrize("shape", [(2,), (3, 3), (2, 3)])
+def test_abcd_from_matrix_rejects_invalid_shape(shape):
+    with pytest.raises(ValueError, match="shape"):
+        ABCD.from_matrix(np.zeros(shape))
+
+
+# -------------------------
+# APERTURE & GAUSSIAN APERTURE
+# -------------------------
 def test_gaussian_aperture_declaration():
     aperture = GaussianAperture(a=1e-3)
 
-    assert aperture.parameter_names == ("a", "wavelength")
+    assert aperture.parameter_names == ("a",)
     assert aperture.a.value == 1e-3
-
-    assert isinstance(aperture.wavelength, InputNode)
-    assert isinstance(aperture.wavelength.node, Symbol)
-    assert aperture.wavelength.node.key == "wavelength"
-
     assert aperture.element_length == 0.0
     assert aperture.refractive_index is None
+    assert aperture.band_limited is True
+    assert aperture.symmetries == (Symmetry.ROTATIONAL | Symmetry.SEPARABLE)
+    assert isinstance(aperture, (Paraxial2x2, Paraxial4x4, FieldMask))
 
 
 def test_gaussian_aperture_matrix():
@@ -478,31 +548,73 @@ def test_gaussian_aperture_matrix():
 
     aperture = GaussianAperture(a=radius)
 
-    matrix = evaluate_matrix(
-        aperture,
-        context={"wavelength": wavelength},
+    for index in (1.0, 1.5):
+        matrix = evaluate_matrix(
+            aperture,
+            n=index,
+            wavelength=wavelength,
+        )
+
+        expected = np.array([
+            [1.0, 0.0],
+            [
+                -1j * wavelength / (np.pi * index * radius**2),
+                1.0,
+            ],
+        ])
+
+        np.testing.assert_allclose(matrix, expected)
+
+    x = np.array([0.0, radius])
+    y = np.array([0.0, 0.0])
+    np.testing.assert_allclose(
+        np.asarray(aperture.numeric().mask(x, y, wavelength)),
+        [1.0, np.exp(-1.0)],
     )
 
-    expected = np.array([
-        [1.0, 0.0],
-        [
-            -1j * wavelength / (np.pi * radius**2),
-            1.0,
-        ],
-    ])
 
-    np.testing.assert_allclose(matrix, expected)
+def test_gaussian_aperture_instances_are_independent_and_scale_with_wavelength_and_medium():
+    first = GaussianAperture(a=1e-3)
+    second = GaussianAperture(a=2e-3)
+
+    assert first.a.node is not second.a.node
+    assert evaluate_matrix(first, n=1.0, wavelength=1e-6)[1, 0] == pytest.approx(-1j / np.pi)
+    assert evaluate_matrix(second, n=1.0, wavelength=1e-6)[1, 0] == pytest.approx(-1j / (4 * np.pi))
+    assert evaluate_matrix(first, n=1.5, wavelength=1e-6)[1, 0] == pytest.approx(-1j / (1.5 * np.pi))
+
+
+def test_hard_aperture_validation_symmetries_and_mask():
+    circular = Aperture(radius=1e-3).numeric()
+    assert circular.band_limited is False
+    assert circular.symmetries == Symmetry.ROTATIONAL
+    np.testing.assert_array_equal(
+        np.asarray(circular.mask(np.array([0.0, 2e-3]), np.array([0.0, 0.0]), 1064e-9)),
+        [1.0, 0.0],
+    )
+
+    rect = Aperture(width=2e-3, height=4e-3).numeric()
+    assert rect.symmetries == (Symmetry.MIRROR_X | Symmetry.MIRROR_Y | Symmetry.SEPARABLE)
+    np.testing.assert_array_equal(
+        np.asarray(rect.mask(np.array([0.5e-3, 1.5e-3]), np.array([1.5e-3, 0.0]), 1064e-9)),
+        [1.0, 0.0],
+    )
+
+    with pytest.raises(ValueError, match="either radius or"):
+        Aperture(radius=1e-3, width=1e-3)
+    with pytest.raises(ValueError, match="requires either"):
+        Aperture()
 
 
 # ----
 # GRIN
 # ----
-
 def test_grin_declaration():
     element = GRIN(d=0.02, g=10.0, n=1.5)
 
     assert element.parameter_names == ("d", "g", "n")
     assert element.element_length is element.d
+    assert element.medium_in is element.n
+    assert element.medium_out is element.n
     assert element.refractive_index is element.n
     assert (element.d.value, element.g.value, element.n.value) == (0.02, 10.0, 1.5)
 
@@ -540,20 +652,29 @@ def test_grin_sinc_derivatives_at_zero_match_taylor_limit(order, expected):
     from diffractix.backend import grad, hessian, jit
 
     element = GRIN(d=0.02, g=Parameter(0.0, variable=True), n=1.5)
-    compiled = compile_graph([element.matrix[0][1]])
+    ctx = CompileContext()
+    slots = element.register_roots(ctx)
+    compiled = compile_graph(ctx.roots)
+
+    def eval_b(theta):
+        num = element.with_values(slots, compiled.evaluate(theta))
+        _, b, _, _ = num.paraxial_2x2(1.0, 1064e-9)
+        return b
 
     # sin(g*d)/g = d - g^2*d^3/6 + O(g^4), so B''(0) = -d^3/3.
     differentiate = grad if order == 1 else hessian
-    derivative = differentiate(lambda theta: compiled.evaluate(theta)[0])
+    derivative = differentiate(eval_b)
     for evaluate in (derivative, jit(derivative)):
         np.testing.assert_allclose(
-            evaluate(np.array([0.0])), np.full((1,) * order, expected),
-            rtol=1e-12, atol=1e-15,
+            evaluate(np.array([0.0])),
+            np.full((1,) * order, expected),
+            rtol=1e-12,
+            atol=1e-15,
         )
 
 
-@pytest.mark.parametrize("element", [ThinLens(f=-0.1), Mirror(R=-0.5), Plane()],
-                         ids=["thin-lens", "mirror", "plane"])
+@pytest.mark.parametrize("element", [ThinLens(f=-0.1), Plane()],
+                         ids=["thin-lens", "plane"])
 def test_powered_and_reference_elements_have_no_local_solver_constraints(element):
     assert element.constraints == ()
 
@@ -565,18 +686,8 @@ def test_plane_has_no_optical_power_length_or_independent_parameters():
     assert plane.element_length == 0.0
     assert plane.refractive_index is None
     assert plane.parameters == ()
-
-
-def test_aperture_instances_have_independent_symbols_and_complex_power():
-    first = GaussianAperture(a=1e-3)
-    second = GaussianAperture(a=2e-3)
-
-    assert first.wavelength.node is not second.wavelength.node
-    assert first.wavelength.node.key == second.wavelength.node.key == "wavelength"
-    first.wavelength = 1e-6
-    assert isinstance(second.wavelength.node, Symbol)
-    assert evaluate_matrix(first)[1, 0] == pytest.approx(-1j / np.pi)
-    assert evaluate_matrix(second, {"wavelength": 1e-6})[1, 0] == pytest.approx(-1j / (4 * np.pi))
+    assert plane.is_probe is True
+    assert plane.symmetries is Symmetry.UNIFORM
 
 
 @pytest.mark.parametrize("factory, field", [
@@ -588,32 +699,17 @@ def test_aperture_instances_have_independent_symbols_and_complex_power():
 def test_physical_domain_constraints_follow_reassignment(factory, field):
     element = factory()
     handle = getattr(element, field)
-    constraint = next(item for item in element.constraints if item.left is handle)
+    constraint = next(item for item in element.constraints if item.quantity is handle)
 
     setattr(element, field, -0.1)
 
     assert getattr(element, field) is handle
-    assert constraint.left is handle
-    assert constraint.left.evaluate() == -0.1
-    assert constraint.right.evaluate() == 0.0
-
-
-@pytest.mark.parametrize("shape", [(2,), (3, 3), (2, 3)])
-def test_abcd_rejected_matrix_shape_leaves_coefficients_and_existing_expressions_unchanged(shape):
-    element = ABCD(A=2.0, B=3.0, C=4.0, D=5.0)
-    handles = element.parameters[:4]
-    expression = element.A + element.B
-
-    with pytest.raises(ValueError, match="shape"):
-        element.matrix = np.zeros(shape)
-
-    assert all(old is new for old, new in zip(handles, element.parameters[:4]))
-    np.testing.assert_array_equal(evaluate_matrix(element), [[2.0, 3.0], [4.0, 5.0]])
-    assert expression.evaluate() == 5.0
+    assert constraint.quantity is handle
+    assert constraint.quantity.evaluate() == -0.1
+    assert constraint.lower_bound >= 0.0
 
 
 def test_elements_can_be_deep_copied_into_independent_parameters():
-    import copy
     lens = ThinLens(f=0.1)   # a number becomes a Parameter owned by the lens
     lens.f.variable(bounds=(0.05, 0.2))
     clone = copy.deepcopy(lens)

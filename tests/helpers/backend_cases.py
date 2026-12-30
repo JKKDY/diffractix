@@ -43,7 +43,7 @@ def _integration():
                       "hessian": hessian(lambda value: xp.sum(optics(value)**2))(point),
                       "jit": jit(optics)(point)}
     position = Parameter(0.001).variable(bounds=(-0.005, 0.005))
-    ray = Ray(x=position, theta=0.01)
+    ray = Ray.from_angle(x=position, theta=0.01)
     solver = Solver(System(Space(d=0.1), source=ray))
     solver.target(lambda result: (result.final.x - 0.003) / 0.001)
     solution = solver.solve(optimizer="scipy", jit=True, options={"ftol": 1e-12})

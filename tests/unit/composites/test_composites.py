@@ -5,17 +5,16 @@ import pytest
 
 from diffractix.composites import FourF, Slab, ThickLens, Telescope
 from diffractix.system import AMBIENT_N
-from diffractix.graph import Node, Parameter
+from diffractix.graph import Parameter
 from diffractix import Ray, System, ThinLens
 
 
-def aggregate_matrix(composite, bindings=None):
+def aggregate_matrix(composite, bindings=None, n=1.0, wavelength=1064e-9):
     matrix = np.eye(2)
     for leaf in composite.leaf_elements:
-        current = np.array([
-            [entry.evaluate(bindings=bindings or {}) if isinstance(entry, Node) else entry for entry in row]
-            for row in leaf.matrix
-        ])
+        num_leaf = leaf.numeric(bindings=bindings or {})
+        a, b, c, d = num_leaf.paraxial_2x2(n, wavelength)
+        current = np.array([[float(a), float(b)], [float(c), float(d)]])
         matrix = current @ matrix
     return matrix
 
@@ -243,7 +242,7 @@ def test_a_part_swapped_after_use_is_seen_by_the_composite_and_the_build():
     assert len(telescope) == 3
     telescope.lens2 = ThinLens(f=0.5)
     assert telescope.elements[2] is telescope.lens2
-    simulation = System(telescope, source=Ray(x=0, theta=0, n=1)).build()
+    simulation = System(telescope, source=Ray.from_angle(x=0, theta=0, n=1)).build()
     assert any(data.element is telescope.lens2 for data in simulation.element_data)
 
 

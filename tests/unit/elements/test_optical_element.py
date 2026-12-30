@@ -1,14 +1,29 @@
+from dataclasses import dataclass
+from typing import Any
+
 import pytest
 
-from dataclasses import dataclass
-
-from diffractix import parameter
+from diffractix import Symmetry, parameter
+from diffractix.compiler import CompileContext
 from diffractix.elements.element import OpticalElement
-from diffractix.graph import Node, Parameter, InputNode, Symbol
+from diffractix.elements.protocols import (
+    FieldMask,
+    JonesMask,
+    Paraxial2x2,
+    Paraxial4x4,
+    Periodic,
+    PhaseGradient,
+)
+from diffractix.geometry import Sphere
 from diffractix.graph import (
     ASTCycleError,
+    InputNode,
+    Node,
+    Parameter,
+    Symbol,
     UnresolvedInputError,
     UnsupportedNodeError,
+    compile_graph,
 )
 
 
@@ -18,12 +33,8 @@ class DummyElement(OpticalElement):
     x: Node
     metadata: str = "test"
 
-    @property
-    def matrix(self):
-        return (
-            (1.0, self.x),
-            (0.0, 1.0),
-        )
+    def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+        return (1.0, self.x, 0.0, 1.0)
 
     @property
     def element_length(self):
@@ -36,35 +47,28 @@ class ExplicitParameterElement(OpticalElement):
     gain: float = parameter(2.0)
     metadata: str = "test"
 
-    @property
-    def matrix(self):
-        return (
-            (self.gain, 0.0),
-            (0.0, 1.0),
-        )
-
-    @property
-    def element_length(self):
-        return 0.0
+    def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+        return (self.gain, 0.0, 0.0, 1.0)
 
 
 @dataclass(eq=False, kw_only=True)
 class ValidationElement(OpticalElement):
-    matrix_value: object = ((1.0, 0.0), (0.0, 1.0))
     length_value: object = 0.0
-    refractive_index_value: object | None = None
-
-    @property
-    def matrix(self):
-        return self.matrix_value
+    medium_in_value: object | None = None
+    medium_out_value: object | None = None
+    extra: Node | None = None
 
     @property
     def element_length(self):
         return self.length_value
 
     @property
-    def refractive_index(self):
-        return self.refractive_index_value
+    def medium_in(self):
+        return self.medium_in_value
+
+    @property
+    def medium_out(self):
+        return self.medium_out_value
 
 
 class UnsupportedTestNode(Node):
@@ -107,13 +111,8 @@ def test_node_union_annotation_declares_parameter():
 
         x: Node | None = None
 
-        @property
-        def matrix(self):
-            return ((1.0, 0.0), (0.0, 1.0))
-
-        @property
-        def element_length(self):
-            return 0.0
+        def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+            return (1.0, 0.0, 0.0, 1.0)
 
     element = OptionalParameterElement()
 
@@ -151,59 +150,32 @@ def test_refractive_index_defaults_to_none():
     assert element.refractive_index is None
 
 
-def test_optical_element_requires_matrix():
-
+def test_element_structural_defaults_and_protocol_membership():
     @dataclass(eq=False, kw_only=True)
-    class MissingMatrixElement(OpticalElement):
+    class BareElement(OpticalElement):
+        pass
 
-        x: Node
+    bare = BareElement()
+    assert bare.element_length == 0.0
+    assert bare.medium_in is None
+    assert bare.medium_out is None
+    assert bare.refractive_index is None
+    assert bare.symmetries is Symmetry.NONE
+    assert bare.is_probe is False
+    assert bare.is_propagation is False
+    assert bare.reflects_axis is False
+    assert bare.interface_branch is None
+    for proto in (Paraxial2x2, Paraxial4x4, FieldMask, JonesMask, PhaseGradient, Periodic):
+        assert not isinstance(bare, proto)
 
-        @property
-        def element_length(self):
-            return 0.0
-
-    with pytest.raises(TypeError):
-        MissingMatrixElement(x=1.0)
-
-
-def test_optical_element_requires_element_length():
-
-    @dataclass(eq=False, kw_only=True)
-    class MissingLengthElement(OpticalElement):
-
-        x: Node
-
-        @property
-        def matrix(self):
-            return ((1.0, 0.0), (0.0, 1.0))
-
-    with pytest.raises(TypeError):
-        MissingLengthElement(x=1.0)
+    dummy = DummyElement(x=1.0)
+    assert isinstance(dummy, Paraxial2x2)
+    assert not isinstance(dummy, Paraxial4x4)
 
 
 # ----------------------
-# BUILD REPRESENTATION
+# VALIDATION & HOOKS
 # ----------------------
-
-@pytest.mark.parametrize(
-    ("matrix", "error", "message"),
-    (
-        (None, TypeError, "matrix must be a 2x2"),
-        (((1.0, 0.0),), ValueError, "exactly 2 rows"),
-        (((1.0, 0.0), (0.0, 1.0), (1.0, 1.0)), ValueError, "exactly 2 rows"),
-        (((1.0,), (0.0, 1.0)), ValueError, "matrix row 0"),
-        (((1.0, 0.0, 1.0), (0.0, 1.0, 1.0)), ValueError, "matrix row 0"),
-        ((1.0, (0.0, 1.0)), TypeError, "matrix row 0"),
-        (((True, 0.0), (0.0, 1.0)), TypeError, r"matrix\[0\]\[0\]"),
-        ((("bad", 0.0), (0.0, 1.0)), TypeError, r"matrix\[0\]\[0\]"),
-    ),
-)
-def test_build_validation_rejects_invalid_matrix_structure(matrix, error, message):
-    element = ValidationElement(matrix_value=matrix)
-
-    with pytest.raises(error, match=message):
-        element.validate()
-
 
 @pytest.mark.parametrize("length", (True, 1j, "0.1"))
 def test_build_validation_rejects_invalid_element_length(length):
@@ -213,83 +185,88 @@ def test_build_validation_rejects_invalid_element_length(length):
         element.validate()
 
 
+@pytest.mark.parametrize("field_name", ("medium_in", "medium_out"))
 @pytest.mark.parametrize("index", (True, 1j, "1.5"))
-def test_build_validation_rejects_invalid_refractive_index(index):
-    element = ValidationElement(refractive_index_value=index)
+def test_build_validation_rejects_invalid_medium_index(field_name, index):
+    kwargs = {f"{field_name}_value": index}
+    element = ValidationElement(**kwargs)
 
-    with pytest.raises(TypeError, match="refractive_index"):
+    with pytest.raises(TypeError, match=field_name):
         element.validate()
 
 
-def test_build_validation_accepts_numeric_scalars_nodes_and_optional_index():
+def test_build_validation_accepts_numeric_scalars_nodes_and_optional_medium():
     element = ValidationElement(
-        matrix_value=((1, Parameter(0.1)), (0.0, 1.0)),
         length_value=Parameter(0.0),
-        refractive_index_value=None,
+        medium_in_value=None,
+        medium_out_value=None,
+        extra=Parameter(0.1),
     )
 
     element.validate()
 
 
-def test_build_validation_rejects_empty_input_nodes():
-    element = ValidationElement(matrix_value=((InputNode(None), 0.0), (0.0, 1.0)))
+def test_build_validation_allows_empty_optional_medium_handle():
+    element = ValidationElement(
+        medium_in_value=InputNode(None),
+        medium_out_value=InputNode(None),
+    )
+
+    element.validate()
+
+
+def test_build_validation_rejects_empty_input_nodes_in_expressions():
+    element = ValidationElement(extra=InputNode(None) + 1)
 
     with pytest.raises(UnresolvedInputError, match="empty InputNode"):
         element.validate()
 
 
-def test_build_validation_allows_empty_optional_refractive_index_handle():
-    element = ValidationElement(refractive_index_value=InputNode(None))
-
-    element.validate()
-
-
 def test_build_validation_rejects_graph_cycles():
     cyclic = InputNode(None)
     cyclic.node = cyclic
-    element = ValidationElement(matrix_value=((cyclic, 0.0), (0.0, 1.0)))
+    element = ValidationElement(extra=cyclic)
 
     with pytest.raises(ASTCycleError, match="Cycle detected"):
         element.validate()
 
 
 def test_build_validation_rejects_unsupported_node_types():
-    element = ValidationElement(
-        matrix_value=((UnsupportedTestNode(), 0.0), (0.0, 1.0))
-    )
+    element = ValidationElement(extra=UnsupportedTestNode())
 
     with pytest.raises(UnsupportedNodeError, match="Unsupported AST node type"):
         element.validate()
 
 
-@pytest.mark.parametrize("dependency", ["length", "index"])
-def test_build_validation_walks_dependencies_outside_the_matrix(dependency):
+@pytest.mark.parametrize("dependency", ["length", "medium_in", "medium_out"])
+def test_build_validation_walks_dependencies_outside_parameters(dependency):
     empty = InputNode(None)
-    kwargs = {"length_value": empty} if dependency == "length" else {"refractive_index_value": empty + 1}
+    kwargs = {f"{dependency}_value": empty + 1}
     element = ValidationElement(**kwargs)
 
     with pytest.raises(UnresolvedInputError, match="empty InputNode"):
         element.validate()
 
 
-def test_optional_index_does_not_hide_the_same_empty_handle_in_required_matrix():
+def test_optional_medium_does_not_hide_unresolved_dependency_elsewhere():
     empty = InputNode(None)
     element = ValidationElement(
-        matrix_value=((1.0, empty), (0.0, 1.0)),
-        refractive_index_value=empty,
+        medium_out_value=empty,
+        extra=empty + 1,
     )
 
     with pytest.raises(UnresolvedInputError, match="empty InputNode"):
         element.validate()
 
 
-def test_build_validation_accepts_shared_graph_dependencies_and_complex_coefficients():
+def test_build_validation_accepts_shared_graph_dependencies():
     parameter = Parameter(0.1)
     shared = parameter + 1
     element = ValidationElement(
-        matrix_value=((shared, 1j * shared), (shared, shared)),
         length_value=shared,
-        refractive_index_value=shared,
+        medium_in_value=shared,
+        medium_out_value=shared,
+        extra=1j * shared,
     )
 
     element.validate()
@@ -298,12 +275,49 @@ def test_build_validation_accepts_shared_graph_dependencies_and_complex_coeffici
     assert parameter.value == 0.1
 
 
-def test_build_validation_rejects_array_as_a_single_matrix_coefficient():
-    import numpy as np
+def test_automatic_register_roots_with_values_numeric_and_require():
+    @dataclass(eq=False, kw_only=True)
+    class CompositeFieldElement(OpticalElement):
+        gain: Node
+        coeffs: tuple[Node, ...] = ()
+        optional: Node | None = None
+        surface: Sphere | None = None
 
-    element = ValidationElement(matrix_value=((1.0, np.array([0.0])), (0.0, 1.0)))
-    with pytest.raises(TypeError, match=r"matrix\[0\]\[1\]"):
-        element.validate()
+        def __post_init__(self):
+            super().__post_init__()
+            if getattr(type(self), "_is_numerical", False):
+                return
+            self.require(self.gain > 0, label=f"{self.label}: gain > 0")
+
+    g = Parameter(2.0).variable()
+    r = Parameter(0.5).variable()
+    el = CompositeFieldElement(
+        gain=g,
+        coeffs=(1.0, 2.0 * g),
+        surface=Sphere(R=r),
+        label="Custom",
+    )
+    assert len(el.constraints) == 1
+    assert el.constraints[0].quantity is el.gain
+
+    num_direct = el.numeric()
+    assert getattr(type(num_direct), "_is_numerical", False)
+    assert num_direct.gain == 2.0
+    assert num_direct.coeffs == (1.0, 4.0)
+    assert num_direct.optional is None
+    assert num_direct.surface.R == 0.5
+    assert num_direct.numeric() is num_direct
+
+    ctx = CompileContext()
+    slots = el.register_roots(ctx)
+    program = compile_graph(ctx.roots)
+    values = program.evaluate([3.0, 0.25])
+    num_compiled = el.with_values(slots, values)
+    assert getattr(type(num_compiled), "_is_numerical", False)
+    assert num_compiled.gain == 3.0
+    assert num_compiled.coeffs == (1.0, 6.0)
+    assert num_compiled.optional is None
+    assert num_compiled.surface.R == 0.25
 
 
 # -------

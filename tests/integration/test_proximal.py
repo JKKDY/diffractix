@@ -22,7 +22,7 @@ def optimizer(request):
 def test_proximal_projects_reference_in_scaled_coordinates(optimizer):
     a = Parameter(1).variable(bounds=(0, 10))
     b = Parameter(8).variable(bounds=(0, 20))
-    solver = Solver(System(source=Ray(x=a, theta=b, n=1))).require(a + b == 10)
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=b, n=1))).require(a + b == 10)
     reference = solver.simulation.initial_values
     reference[a], reference[b] = 2, 6
 
@@ -42,7 +42,7 @@ def test_proximal_projects_reference_in_scaled_coordinates(optimizer):
 def test_proximal_does_not_move_the_unique_feasible_point_or_count_a_pin(optimizer):
     a = Parameter(1).variable(bounds=(0, 4))
     b = Parameter(2).variable(bounds=(0, 4))
-    solver = Solver(System(source=Ray(x=a, theta=b, n=1))).require(a == 3)
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=b, n=1))).require(a == 3)
     bounds = {"x_lower": [0, 2], "x_upper": [4, 2]}
     plain = solver.solve(optimizer=optimizer, **bounds)
     near = solver.solve(optimizer=optimizer, proximal=[1, 100], **bounds)
@@ -55,7 +55,7 @@ def test_proximal_does_not_move_the_unique_feasible_point_or_count_a_pin(optimiz
 
 def test_proximal_weight_changes_the_soft_optimum_and_costs_are_separate(optimizer):
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
     disabled = solver.solve(optimizer=optimizer)
     near = solver.solve(optimizer=optimizer, proximal=[0.5], proximal_weight=1)
 
@@ -70,7 +70,7 @@ def test_proximal_weight_changes_the_soft_optimum_and_costs_are_separate(optimiz
 
 def test_proximal_can_be_the_only_objective(optimizer):
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1)))
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=0, n=1)))
     solution = solver.solve(optimizer=optimizer, proximal=[3])
     assert solution.success and solution.feasible, solution.message
     assert solution.value(a) == pytest.approx(2)
@@ -89,7 +89,7 @@ def test_proximal_can_be_the_only_objective(optimizer):
 ])
 def test_proximal_rejects_invalid_inputs(kwargs, error, message):
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(a - 0.5)
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=0, n=1))).target(a - 0.5)
     with pytest.raises(error, match=message):
         solver.solve(**kwargs)
     solver.target(a - 1.5)
@@ -106,7 +106,7 @@ def test_casadi_reuses_the_nlp_with_new_proximal_references_and_weights(monkeypa
     compile_nlp = Mock(wraps=casadi._compile_nlp)
     monkeypatch.setattr(casadi, "_compile_nlp", compile_nlp)
     a = Parameter(1).variable(bounds=(0, 2))
-    solver = Solver(System(source=Ray(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
+    solver = Solver(System(source=Ray.from_angle(x=a, theta=0, n=1))).target(Objective(a - 1.5, scale=1))
 
     plain = solver.solve(optimizer="casadi")
     first = solver.solve(optimizer="casadi", proximal=[0.5])

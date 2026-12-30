@@ -6,9 +6,22 @@ from types import MappingProxyType
 import numpy as np
 import pytest
 
-from diffractix import GaussianBeam, Node, OpticalElement, OpticalState, Parameter, ParaxialState, Ray, RayBundle, Symbol, parameter
+from diffractix import (
+    Beam,
+    Frame,
+    GaussianBeam,
+    Node,
+    OpticalElement,
+    OpticalState,
+    Parameter,
+    Ray,
+    RayBundle,
+    Symbol,
+    Symmetry,
+    parameter,
+)
 from diffractix.backend import grad, hessian, jit, xp
-from diffractix.graph import ASTCycleError, InputNode, UnresolvedInputError
+from diffractix.graph import ASTCycleError, Comparison, InputNode, UnresolvedInputError
 from diffractix.system import AMBIENT_N
 
 
@@ -26,26 +39,22 @@ class FieldDeclarations:
 
 @dataclass(eq=False, kw_only=True)
 class ExampleInput(FieldDeclarations, OpticalState):
-    pass
+    n: Node = 1.0
 
 
 @dataclass(eq=False, kw_only=True)
 class ExampleElement(FieldDeclarations, OpticalElement):
-    @property
-    def matrix(self):
-        return ((1.0, 0.0), (0.0, 1.0))
-
-    @property
-    def element_length(self):
-        return 0.0
+    pass
 
 
 @dataclass(eq=False, kw_only=True)
 class ParentInput(OpticalState):
+    n: Node = 1.0
     signal: Node = 2.0
     doubled: Node = field(init=False)
 
     def __post_init__(self):
+        super().__post_init__()
         self.doubled = 2 * self.signal
 
 
@@ -65,20 +74,39 @@ class DerivedInput(ParentInput):
         return self.total**2
 
 
-def test_paraxial_state_requires_a_propagation_implementation_in_both_forms():
-    assert ParaxialState.result_columns == ()
-    for state_type in (ParaxialState, ParaxialState.numerical_type()):
-        with pytest.raises(TypeError, match="abstract.*propagate"):
-            state_type()
+def test_optical_state_and_beam_defaults_and_contracts():
+    state = OpticalState()
+    assert isinstance(state.n.node, Symbol)
+    assert state.n.node.key == AMBIENT_N.key
+    assert isinstance(state.frame, Frame)
+    assert state.coherence_id == 0
+    assert state.symmetries is Symmetry.NONE
+    with pytest.raises(TypeError, match="Cannot scale optical state"):
+        state.scale(0.5)
+
+    with pytest.raises(TypeError, match="wavelength"):
+        Beam()
+
+    beam = Beam(wavelength=1e-6)
+    assert len(beam.constraints) == 2
+    assert all(isinstance(c, Comparison) for c in beam.constraints)
+    assert OpticalState.numerical_type() is OpticalState.numerical_type()
+    assert Beam.numerical_type() is Beam.numerical_type()
 
 
-@pytest.mark.parametrize("object_type", [ExampleInput, ExampleElement])
-def test_inputs_and_elements_share_wrapping_and_variable_selection(object_type):
+@pytest.mark.parametrize(
+    "object_type, expected_names",
+    [
+        (ExampleInput, ("n", "direct", "subclass", "explicit", "optional")),
+        (ExampleElement, ("direct", "subclass", "explicit", "optional")),
+    ],
+)
+def test_inputs_and_elements_share_wrapping_and_variable_selection(object_type, expected_names):
     samples = np.array([1.0j, 2.0j], dtype="complex64")
     ordinary = np.float32(5.0)
     source = object_type(samples=samples, plain=ordinary)
 
-    assert source.parameter_names == ("direct", "subclass", "explicit", "optional")
+    assert source.parameter_names == expected_names
     for name, value in (("direct", 2.0), ("subclass", 3.0), ("explicit", 4.0)):
         handle = getattr(source, name)
         assert isinstance(handle, InputNode)
@@ -156,19 +184,19 @@ def test_numeric_bindings_resolve_symbols_without_being_mutated():
 def test_shared_parameters_and_symbol_keys_do_not_cache_values_between_conversions():
     shared = Parameter(0.25).variable()
     key = ("input", "offset")
-    source = Ray(x=shared + Symbol(key), theta=2 * shared + Symbol(key), n=1.0)
-    x_handle, theta_handle = source.x, source.theta
+    source = Ray(x=shared + Symbol(key), y=2 * shared + Symbol(key), n=1.0)
+    x_handle, y_handle = source.x, source.y
 
     first = source.numeric({key: 1.0})
     shared.fixed()
     shared.value = 0.5
     second = source.numeric({key: 2.0})
 
-    assert (first.x, first.theta) == (1.25, 1.5)
-    assert (second.x, second.theta) == (2.5, 3.0)
+    assert (first.x, first.y) == (1.25, 1.5)
+    assert (second.x, second.y) == (2.5, 3.0)
     assert first is not second
     assert type(first) is type(second) is source.numerical_type()
-    assert source.x is x_handle and source.theta is theta_handle
+    assert source.x is x_handle and source.y is y_handle
     assert shared.value == 0.5 and not shared.is_variable
 
 
@@ -232,8 +260,8 @@ def test_inherited_fields_and_post_init_recompute_numerical_derived_fields():
 
     numerical = source.numeric()
 
-    assert parent.parameter_names == ("signal", "doubled")
-    assert source.parameter_names == ("signal", "doubled", "gain", "total")
+    assert parent.parameter_names == ("n", "signal", "doubled")
+    assert source.parameter_names == ("n", "signal", "doubled", "gain", "total")
     assert isinstance(numerical, DerivedInput)
     assert numerical.signal == 5.0
     assert numerical.doubled == 10.0
@@ -264,7 +292,7 @@ def test_numeric_does_not_evaluate_stale_init_false_fields():
     assert source.summary == -999.0
 
 
-def test_numeric_supports_inputs_without_graph_fields_and_preserves_numerical_data():
+def test_numeric_supports_inputs_with_only_base_graph_fields_and_preserves_numerical_data():
     @dataclass(eq=False)
     class NumericalOnly(OpticalState):
         value: float
@@ -273,15 +301,17 @@ def test_numeric_supports_inputs_without_graph_fields_and_preserves_numerical_da
 
     scalar = np.float32(1.25)
     samples = np.array([], dtype="complex64")
-    source = NumericalOnly(scalar, 1.0j, samples)
+    source = NumericalOnly(scalar, 1.0j, samples, n=1.0)
 
     numerical = source.numeric()
 
-    assert source.parameter_names == numerical.parameter_names == ()
+    assert source.parameter_names == ("n",)
+    assert numerical.parameter_names == ()
     assert numerical is not source
     assert numerical.value is scalar
     assert numerical.phase == 1.0j
     assert numerical.samples is samples
+    assert numerical.n == 1.0
     assert type(numerical) is source.numerical_type()
 
 
@@ -299,11 +329,22 @@ def test_optional_graph_fields_keep_none_and_can_be_assigned_later():
     assert source.numeric().optional is None
 
 
-@pytest.mark.parametrize("input_type, arguments, expected", [
-    (Ray, {"x": 1e-3, "theta": 0.02}, ("x", "theta", "n")),
-    (RayBundle, {"x": np.array([1e-3]), "theta": np.array([0.02])}, ("n",)),
-    (GaussianBeam, {"q": 1.0j, "wavelength": 1e-6}, ("q", "wavelength", "n")),
-])
+@pytest.mark.parametrize(
+    "input_type, arguments, expected",
+    [
+        (Ray, {"x": 1e-3, "dy": 0.02}, ("n", "x", "y", "z", "dx", "dy", "dz", "opl", "power", "wavelength")),
+        (
+            RayBundle,
+            {"X": np.array([[1e-3, 0.0, 0.0]]), "d": np.array([[0.0, 0.0, 1.0]])},
+            ("n", "wavelength"),
+        ),
+        (
+            GaussianBeam,
+            {"Q_inv": np.array([[-1.0j, 0.0], [0.0, -1.0j]]), "wavelength": 1e-6},
+            ("n", "wavelength", "amplitude", "opl"),
+        ),
+    ],
+)
 def test_builtin_inputs_declare_only_scalar_parameters_and_bind_ambient(input_type, arguments, expected):
     source = input_type(**arguments)
     assert source.parameter_names == expected
@@ -313,7 +354,7 @@ def test_builtin_inputs_declare_only_scalar_parameters_and_bind_ambient(input_ty
     with pytest.raises(KeyError, match="ambient_n"):
         source.numeric()
     numerical = source.numeric({AMBIENT_N.key: 1.5})
-    assert numerical.refractive_index == 1.5
+    assert numerical.n == 1.5
     assert numerical.parameter_names == ()
 
 
@@ -389,8 +430,8 @@ def test_numeric_binding_path_retains_gradients_hessians_and_jit():
 
 
 def test_builtin_default_symbols_and_constraints_are_independent_per_input():
-    first = Ray(x=0.0, theta=0.0)
-    second = Ray(x=0.0, theta=0.0)
+    first = Ray(x=0.0)
+    second = Ray(x=0.0)
     constraint = first.x >= 0
 
     first.require(constraint)
@@ -400,66 +441,67 @@ def test_builtin_default_symbols_and_constraints_are_independent_per_input():
     with pytest.raises(KeyError, match="ambient_n"):
         second.numeric()
     # Each source carries its own n > 0, plus what the user added.
-    assert [item.label for item in first.constraints[:1]] == [f"{first.label}: n > 0"]
+    assert isinstance(first.constraints[0], Comparison)
     assert len(first.constraints) == 2 and first.constraints[1] is constraint
-    assert [item.label for item in second.constraints] == [f"{second.label}: n > 0"]
+    assert len(second.constraints) == 1 and isinstance(second.constraints[0], Comparison)
 
 
-@pytest.mark.parametrize("input_type, arguments, quantity, expected", [
-    (Ray, {"x": 1e-3, "theta": 0.01, "n": 1.0}, "x", 2e-3),
-    (RayBundle, {"x": np.array([1e-3]), "theta": np.array([0.01]), "n": 1.0}, "x", [2e-3]),
-    (GaussianBeam, {"q": 1j, "wavelength": 1e-6, "n": 1.0}, "q", 0.1 + 1j),
-])
-def test_custom_input_subclasses_remain_numerical_after_inherited_propagation(
-    input_type, arguments, quantity, expected,
-):
-    @dataclass(eq=False)
-    class CustomInput(input_type):
+def test_custom_input_subclasses_remain_numerical_after_scale():
+    from dataclasses import replace
+
+    @dataclass(eq=False, kw_only=True)
+    class CustomInput(OpticalState):
+        amplitude: Node = 2.0
         calibration: float = 1.25
+
+        def scale(self, coeff, *, frame_out=None):
+            return replace(self, amplitude=self.amplitude * coeff, frame=self.frame if frame_out is None else frame_out)
 
         @property
         def calibrated_value(self):
-            return self.calibration * getattr(self, quantity)
+            return self.calibration * self.amplitude
 
-    declarative = CustomInput(**arguments)
+    declarative = CustomInput(n=1.0)
     source = declarative.numeric()
-    propagated = source.propagate(1.0, 0.1, 0.0, 1.0, n=1.33)
+    target_frame = Frame(z=0.1)
+    scaled = source.scale(0.5, frame_out=target_frame)
 
-    assert type(propagated) is type(source) is CustomInput.numerical_type()
-    assert isinstance(propagated, CustomInput)
-    assert propagated.parameter_names == ()
-    np.testing.assert_allclose(getattr(propagated, quantity), expected)
-    np.testing.assert_allclose(propagated.calibrated_value, 1.25 * np.asarray(expected))
-    assert propagated.refractive_index == 1.33
-    assert source.refractive_index == 1.0
-    propagated.n = 1.5
-    assert propagated.n == 1.5 and not isinstance(propagated.n, Node)
+    assert type(scaled) is type(source) is CustomInput.numerical_type()
+    assert isinstance(scaled, CustomInput)
+    assert scaled.parameter_names == ()
+    np.testing.assert_allclose(scaled.amplitude, 1.0)
+    np.testing.assert_allclose(scaled.calibrated_value, 1.25)
+    assert scaled.n == 1.0
+    assert scaled.frame is target_frame
+    assert source.n == 1.0
+    scaled.n = 1.5
+    assert scaled.n == 1.5 and not isinstance(scaled.n, Node)
 
 
 def test_inputs_get_unique_default_labels_but_numerical_copies_do_not():
-    from diffractix import Ray
-    first, second = Ray(x=0, theta=0, n=1), Ray(x=0, theta=0, n=1)
+    first, second = Ray(x=0, n=1), Ray(x=0, n=1)
     assert first.label != second.label and first.label.startswith("Ray")
-    assert Ray(x=0, theta=0, n=1, label="probe").label == "probe"
+    assert Ray(x=0, n=1, label="probe").label == "probe"
     assert first.numeric().label == first.label
-    assert Ray.numerical_type()(x=0.0, theta=0.0, n=1.0).label is None
+    assert Ray.numerical_type()(x=0.0, n=1.0).label is None
 
 
-@pytest.mark.parametrize("state, expected", [
-    (lambda: Ray(x=1e-3, theta=0), "Ray(x=0.001, theta=0, n=ambient_n)"),
-    (lambda: Ray(x=1e-3, theta=0, n=1.5), "Ray(x=1.0 mm, theta=0 rad, n=1.5)"),
-    (lambda: RayBundle(x=np.zeros(2), theta=np.zeros(2)), "RayBundle(x=array(shape=(2,)), theta=array(shape=(2,)), n=ambient_n)"),
-    (lambda: RayBundle.parallel(radius=1e-3, count=5), "RayBundle(size=5, n=1)"),
-    (lambda: GaussianBeam(q=1j, wavelength=1e-6), "GaussianBeam(q=0+1j, wavelength=1e-06, n=ambient_n)"),
-    (lambda: Ray(x=1e-3, theta=0, n=None), "Ray(x=0.001, theta=0, n=-)"),
-    (lambda: GaussianBeam(q=1j, wavelength=1e-6, n=None), "GaussianBeam(q=0+1j, wavelength=1e-06, n=-)"),
-], ids=["ray-unset-n", "ray", "bundle-unset-n", "bundle", "beam-unset-n", "ray-n-none", "beam-n-none"])
-def test_string_form_of_user_built_states(state, expected):
-    assert str(state()) == expected
+def test_for_display_and_describe_fields_reflect_missing_and_resolved_fields():
+    unset_ray = Ray(x=1e-3)
+    none_ray = Ray(x=1e-3, n=None)
+    ready_ray = Ray(x=1e-3, wavelength=532e-9, n=1.5)
+    unset_beam = GaussianBeam(Q_inv=np.array([[-1j, 0.0], [0.0, -1j]]), wavelength=1e-6)
+    ready_beam = GaussianBeam.from_waist(1e-3, 1e-6, n=1.5)
 
+    assert unset_ray._for_display() is None
+    assert none_ray._for_display() is None
+    assert unset_beam._for_display() is None
+    displayed_ray = ready_ray._for_display()
+    displayed_beam = ready_beam._for_display()
+    assert displayed_ray is not None and displayed_ray.n == 1.5
+    assert displayed_beam is not None and displayed_beam.n == 1.5
 
-@pytest.mark.parametrize("n", ["unset", None])
-def test_plotting_a_beam_without_a_medium_explains_what_is_missing(n):
-    beam = GaussianBeam(q=1j, wavelength=1e-6) if n == "unset" else GaussianBeam(q=1j, wavelength=1e-6, n=n)
-    with pytest.raises(ValueError, match="no value yet.*n=1.0"):
-        beam.plot()
+    assert "n=ambient_n" in unset_ray._describe_fields()
+    assert "n=-" in none_ray._describe_fields()
+    assert "n=1.5" in ready_ray._describe_fields()
+    assert "n=ambient_n" in unset_beam._describe_fields()

@@ -8,7 +8,7 @@ from diffractix import Constraint, Parameter, Plane, Ray, Solver, Space, System
 def test_built_constraint_program_retains_handle_before_external_reassignment(owner):
     distance = Parameter(0.05).variable(bounds=(0.01, 0.3))
     space = Space(d=distance)
-    system = System(space, source=Ray(x=0, theta=0.01, n=1))
+    system = System(space, source=Ray(x=0, dx=0.01, dz=1, n=1))
     getattr(system if owner == "system" else space, "require")(
         Constraint(space.d, upper_bound=0.1, label="original limit"))
     simulation = system.build()
@@ -25,17 +25,17 @@ def test_built_constraint_program_retains_handle_before_external_reassignment(ow
 
 def test_source_and_model_mutation_cannot_change_an_existing_solution():
     position = Parameter(0.5).variable(bounds=(-2, 2))
-    source = Ray(x=position, theta=0.02, n=1)
+    source = Ray(x=position, dx=0.02, dz=1, n=1)
     space = Space(d=0.1)
     solver = Solver(System(space, source=source)).target(lambda sim: sim.final.x - 1)
     solution = solver.solve()
     initial_result = solution.run()
-    source.theta = 0.9
+    source.dx = 0.9
     source.x = -10
     position.value = -1
     space.d = 10
-    np.testing.assert_allclose(solution.simulation.run().final.vector, [1, 0.02], atol=1e-7)
-    np.testing.assert_allclose(initial_result.final.vector, [1, 0.02], atol=1e-7)
+    np.testing.assert_allclose([solution.simulation.run().final.x, solution.simulation.run().final.dx / solution.simulation.run().final.dz], [1, 0.02], atol=1e-7)
+    np.testing.assert_allclose([initial_result.final.x, initial_result.final.dx / initial_result.final.dz], [1, 0.02], atol=1e-7)
     assert solution.run() is initial_result
     with pytest.raises(RuntimeError, match="fixed"):
         solver.target(position)
@@ -50,7 +50,7 @@ def _weak_references_after_dropping_the_model():
 
     distance = Parameter(0.05).variable(bounds=(0.01, 0.2))
     gap = Space(d=distance)
-    system = System(gap, source=Ray(x=0, theta=0.01, n=1)).add(Plane(), z=0.1)
+    system = System(gap, source=Ray.from_angle(x=0, theta=0.01, n=1)).add(Plane(), z=0.1)
     simulation = system.build()
     solver = Solver(simulation).target(distance / 0.08 - 1)
     solution = solver.solve(optimizer="scipy", options={"ftol": 1e-12})

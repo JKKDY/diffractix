@@ -41,12 +41,12 @@ def _compile_nlp(objective, constraints, variable_count, method, options):
     ((g,), _, _) = _output(constraints(theta))
     constraint_count = g.numel()
 
-    y = ca.SX.sym("y", variable_count)
-    center = ca.SX.sym("center", variable_count)
-    scale = ca.SX.sym("scale", variable_count)
-    constraint_scale = ca.SX.sym("constraint_scale", constraint_count)
-    reference = ca.SX.sym("reference", variable_count)
-    weights = ca.SX.sym("proximal_weights", variable_count)
+    y = ca.MX.sym("y", variable_count)
+    center = ca.MX.sym("center", variable_count)
+    scale = ca.MX.sym("scale", variable_count)
+    constraint_scale = ca.MX.sym("constraint_scale", constraint_count)
+    reference = ca.MX.sym("reference", variable_count)
+    weights = ca.MX.sym("proximal_weights", variable_count)
     physical = center + scale * y
     nlp = {
         "x": y,
@@ -54,7 +54,7 @@ def _compile_nlp(objective, constraints, variable_count, method, options):
         "f": ca.substitute(cost, x, physical) + ca.dot(weights, (y - reference)**2),
         # CasADi 3.7.2 SQP can corrupt memory on some zero-row NLPs.
         "g": (ca.substitute(g, x, physical) / constraint_scale
-              if constraint_count else ca.SX.zeros(1)),
+              if constraint_count else ca.MX.zeros(1)),
     }
     return ca.nlpsol("diffractix", method, nlp, settings), constraint_count
 

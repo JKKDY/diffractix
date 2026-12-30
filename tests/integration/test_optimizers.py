@@ -71,7 +71,7 @@ def test_solver_uses_stopping_defaults_for_nlopt(optimizer):
     from diffractix import Parameter, Ray, Solver, System
 
     x = Parameter(0.5).variable(bounds=(0.0, 2.0))
-    solver = Solver(System(source=Ray(x=x, theta=0, n=1))).target(x - 1.25)
+    solver = Solver(System(source=Ray.from_angle(x=x, theta=0, n=1))).target(x - 1.25)
 
     solution = solver.solve(optimizer=optimizer)
 

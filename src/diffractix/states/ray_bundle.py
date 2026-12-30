@@ -329,7 +329,7 @@ class RayBundle(OpticalState):
         ys = np.zeros(cnt, dtype=np.float64)
         zs = np.zeros(cnt, dtype=np.float64)
         X = xp.asarray(np.stack([xs, ys, zs], axis=-1), dtype=xp.float64)
-        dirs = np.stack([-xs, ys, np.full(cnt, float(focus), dtype=np.float64)], axis=-1)
+        dirs = np.stack([-xs / float(focus), ys, np.ones(cnt, dtype=np.float64)], axis=-1)
         dirs = dirs / np.linalg.norm(dirs, axis=-1, keepdims=True)
         d = xp.asarray(dirs, dtype=xp.float64)
         kwargs: dict[str, Any] = {

@@ -10,7 +10,7 @@ from diffractix.composites import CompositeElement
 
 
 def source():
-    return Ray(x=0.001, theta=0.01, n=1)
+    return Ray.from_angle(x=0.001, theta=0.01, wavelength=1064e-9, n=1)
 
 
 class Group(CompositeElement):
@@ -114,7 +114,7 @@ def test_a_reference_that_puts_the_front_before_the_system_start_is_rejected():
         System(source=source()).add(Space(d=0.02), z=0.01, at=0.02)
     # With a symbolic position the front is only known at build time.
     system = System(source=source()).add(Space(d=0.02), z=Parameter(0.01), at=0.02)
-    with pytest.raises(ValueError, match=r"starts at z = -0\.01 m, 0\.01 m before the system starts at z = 0 m\."):
+    with pytest.raises(ValueError, match=r"lies 0\.01 m behind the preceding element along the optical axis\."):
         system.build()
 
 
@@ -191,8 +191,8 @@ def test_a_station_at_the_exact_sum_of_earlier_gaps_builds():
 def test_a_real_overlap_names_the_element_and_both_positions():
     system = System(Space(d=0.1), Space(d=0.2), source=source()).add(Plane(label="station"), z=0.29)
     with pytest.raises(ValueError, match=(
-        r"Placement \(Plane 'station'\) added at .*test_positioning\.py:\d+ starts at z = 0\.29 m, "
-        r"0\.01 m before the preceding elements end at z = 0\.3 m\."
+        r"Placement \(Plane 'station'\) added at .*test_positioning\.py:\d+ "
+        r"lies 0\.01 m behind the preceding element along the optical axis\."
     )):
         system.build()
 

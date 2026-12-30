@@ -66,7 +66,7 @@ def test_tracing_errors_are_specific_and_static_validation_still_runs():
     assert run_python("""
 import numpy as np
 from diffractix.backend import jit, require, tracing_errors, xp
-for function in (lambda x: x if x > 0 else -x, float, np.asarray, xp.floor):
+for function in (lambda x: x if x > 0 else -x, float, np.asarray, xp.sort):
     try:
         jit(function)(1.)
     except tracing_errors():

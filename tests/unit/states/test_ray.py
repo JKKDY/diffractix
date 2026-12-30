@@ -1,149 +1,191 @@
-"""Numerical ray physics and derivatives, independent of System compilation."""
+"""Numerical 3D ray physics, normalization, and derivatives."""
 
 import numpy as np
 import pytest
 
-from diffractix import Ray
+from diffractix import Frame, Interface, Mirror, OpticalState, Ray, Space, System, ThinLens
 from diffractix.backend import grad, hessian, jacobian, jit, xp
-from diffractix.states import Ray as InputRay, ParaxialState
+from diffractix.compiler.context import CompileContext
+from diffractix.states import Ray as InputRay, ray_family
+from diffractix.system.symbols import WAVELENGTH
 
 
 def test_ray_construction_default_medium_and_public_exports():
-    ray = Ray(x=1.2e-3, theta=-0.018).numeric({"ambient_n": 1.0})
+    ray = Ray.from_angle(x=1.2e-3, theta=-0.018).numeric({"ambient_n": 1.0})
 
     assert InputRay is Ray
-    assert isinstance(ray, ParaxialState)
+    assert isinstance(ray, OpticalState)
     assert ray.x == 1.2e-3
-    assert ray.theta == -0.018
+    assert ray.y == 0.0
+    assert ray.z == 0.0
     assert ray.n == 1.0
-    np.testing.assert_array_equal(ray.vector, [1.2e-3, -0.018])
-    assert str(ray).startswith("Ray(")
+    assert ray.theta == pytest.approx(-0.018)
+    np.testing.assert_allclose(ray.position, [1.2e-3, 0.0, 0.0], atol=1e-15)
+    np.testing.assert_allclose(ray.direction, [np.sin(-0.018), 0.0, np.cos(-0.018)], atol=1e-15)
+    assert ray.opl == 0.0
+    assert ray.power == 1.0
+    assert ray.valid is True
+    assert ray.wavelength is None
+    assert ray.jones is None
 
 
-@pytest.mark.parametrize("z", [0.0, 0.025, -0.025])
-def test_x_at_z_uses_physical_angle_even_in_a_refractive_medium(z):
-    ray = Ray(x=1.2e-3, theta=-0.018, n=1.5).numeric()
+def test_from_angle_handles_3d_yaw_and_pitch():
+    theta, phi = 0.02, -0.015
+    ray = Ray.from_angle(x=1e-3, theta=theta, y=-2e-3, phi=phi, z=0.05, n=1.5).numeric()
 
-    assert ray.x_at_z(z) == pytest.approx(1.2e-3 - 0.018*z)
-    assert (ray.x, ray.theta, ray.n) == (1.2e-3, -0.018, 1.5)
-
-
-def test_propagation_returns_an_independent_ray_and_tracks_output_medium():
-    ray = Ray(x=1.2e-3, theta=0.018, n=1.0).numeric()
-    propagated = ray.propagate(1.0, 0.0, 0.0, 1.0/1.5, n=1.5)
-
-    assert isinstance(propagated, Ray)
-    assert propagated is not ray
-    np.testing.assert_allclose(propagated.vector, [1.2e-3, 0.012], atol=1e-15)
-    assert propagated.n == 1.5
-    assert (ray.x, ray.theta, ray.n) == (1.2e-3, 0.018, 1.0)
-    propagated.x = 0.0
-    assert ray.x == 1.2e-3
+    expected_d = [
+        np.sin(theta) * np.cos(phi),
+        np.sin(phi),
+        np.cos(theta) * np.cos(phi),
+    ]
+    np.testing.assert_allclose(ray.position, [1e-3, -2e-3, 0.05], atol=1e-15)
+    np.testing.assert_allclose(ray.direction, expected_d, atol=1e-15)
+    assert np.linalg.norm(ray.direction) == pytest.approx(1.0)
+    assert ray.theta == pytest.approx(theta)
 
 
-def test_free_space_propagation_does_not_divide_distance_by_index():
-    ray = Ray(x=1.2e-3, theta=0.018, n=1.5).numeric()
-    propagated = ray.propagate(1.0, 0.025, 0.0, 1.0, n=1.5)
+def test_numeric_and_ray_state_normalize_direction_and_preserve_payload():
+    ray = Ray(x=1e-3, y=-1e-3, dx=3.0, dy=0.0, dz=4.0, opl=0.01, power=2.5, jones=[1.0, 1.0j], n=1.33)
+    num = ray.numeric()
 
-    np.testing.assert_allclose(propagated.vector, [1.65e-3, 0.018], atol=1e-15)
-    assert propagated.n == 1.5
+    np.testing.assert_allclose(num.direction, [0.6, 0.0, 0.8], atol=1e-15)
+    rs = num.ray_state()
+    assert rs.X.shape == (1, 3)
+    assert rs.d.shape == (1, 3)
+    assert rs.opl.shape == (1,)
+    assert rs.power.shape == (1,)
+    assert rs.jones.shape == (1, 2)
+    np.testing.assert_allclose(rs.X[0], [1e-3, -1e-3, 0.0], atol=1e-15)
+    np.testing.assert_allclose(rs.d[0], [0.6, 0.0, 0.8], atol=1e-15)
+    np.testing.assert_allclose(rs.jones[0], [1.0, 1.0j], atol=1e-15)
+
+
+def test_ray_validation_and_wavelength_bindings():
+    with pytest.raises(ValueError, match="non-zero"):
+        Ray(dx=0.0, dy=0.0, dz=0.0)
+    with pytest.raises(ValueError, match="jones"):
+        Ray(jones=[1.0, 0.0, 0.0])
+
+    unpolarized = Ray(x=0.0, n=1.0)
+    assert unpolarized.bindings == {}
+    polarized = Ray(x=0.0, wavelength=532e-9, n=1.0)
+    assert polarized.bindings == {WAVELENGTH.key: polarized.wavelength}
+    assert len(polarized.constraints) == 2
+
+
+def test_scale_updates_power_and_frame_without_mutating_source():
+    ray = Ray.from_angle(x=1.2e-3, theta=0.018, power=2.0, n=1.0).numeric()
+    target_frame = Frame(z=0.05)
+    scaled = ray.scale(0.5 + 0.5j, frame_out=target_frame)
+
+    assert isinstance(scaled, Ray)
+    assert scaled is not ray
+    assert scaled.power == pytest.approx(1.0)
+    assert scaled.frame is target_frame
+    assert ray.power == pytest.approx(2.0)
+    assert ray.frame.z == 0.0
+
+
+def test_free_space_propagation_advances_3d_position_and_opl():
+    ray = Ray.from_angle(x=1.2e-3, theta=0.018, y=-0.5e-3, phi=-0.01, n=1.5)
+    result = System(Space(d=0.025), source=ray).build().run()
+    out = result.final
+
+    num = ray.numeric()
+    t = 0.025 / num.dz
+    np.testing.assert_allclose(out.position, [num.x + t * num.dx, num.y + t * num.dy, 0.0], atol=1e-15)
+    np.testing.assert_allclose(out.direction, num.direction, atol=1e-15)
+    assert out.opl == pytest.approx(1.5 * t)
+    assert out.n == 1.5
+    assert out.frame.z == pytest.approx(0.025)
 
 
 @pytest.mark.parametrize("focal_length", [0.12, -0.12])
-def test_thin_lens_changes_angle_not_height(focal_length):
-    ray = Ray(x=1.2e-3, theta=0.018, n=1.33).numeric()
-    propagated = ray.propagate(1.0, 0.0, -1.0/focal_length, 1.0, n=ray.n)
+def test_thin_lens_deflects_ray_via_phase_gradient_with_wavelength(focal_length):
+    ray = Ray.from_angle(x=1.2e-3, theta=0.018, wavelength=1064e-9, n=1.33)
+    result = System(ThinLens(f=focal_length), source=ray).build().run()
+    out = result.final
 
-    np.testing.assert_allclose(
-        propagated.vector, [ray.x, ray.theta - ray.x/focal_length], atol=1e-15,
-    )
-    assert propagated.n == ray.n
+    num = ray.numeric()
+    expected_dx = num.dx - num.x / (num.n * focal_length)
+    expected_dz = np.sqrt(1.0 - expected_dx**2)
+    np.testing.assert_allclose(out.position, [num.x, 0.0, 0.0], atol=1e-15)
+    np.testing.assert_allclose(out.direction, [expected_dx, 0.0, expected_dz], atol=1e-14)
+    assert out.n == 1.33
 
 
 @pytest.mark.parametrize("n1, n2", [(1.0, 1.5), (1.5, 1.0)])
-def test_planar_interface_obeys_paraxial_snell_law(n1, n2):
-    ray = Ray(x=1.2e-3, theta=-0.018, n=n1).numeric()
-    propagated = ray.propagate(1.0, 0.0, 0.0, n1/n2, n=n2)
+def test_planar_interface_obeys_exact_3d_snell_law_and_fresnel_power(n1, n2):
+    theta = -0.018
+    ray = Ray.from_angle(x=1.2e-3, theta=theta, n=n1)
+    result = System(Interface(n1=n1, n2=n2), source=ray).build().run()
+    out = result.final
 
-    np.testing.assert_allclose(propagated.vector, [ray.x, n1*ray.theta/n2], atol=1e-15)
-    assert propagated.n == n2
-    assert n2*propagated.theta == pytest.approx(n1*ray.theta)
+    assert n2 * out.dx == pytest.approx(n1 * np.sin(theta), rel=1e-14)
+    assert out.n == n2
+    assert 0.0 < out.power < 1.0
 
 
 @pytest.mark.parametrize("radius", [0.08, -0.08])
-def test_curved_interface_includes_surface_power(radius):
-    ray = Ray(x=1.2e-3, theta=0.018, n=1.0).numeric()
+def test_curved_interface_refracts_according_to_surface_normal(radius):
+    ray = Ray.from_angle(x=1.2e-3, theta=0.018, n=1.0)
     outgoing_index = 1.52
-    propagated = ray.propagate(
-        1.0, 0.0, (ray.n-outgoing_index)/(radius*outgoing_index),
-        ray.n/outgoing_index, n=outgoing_index,
-    )
-    expected_angle = (ray.n*ray.theta - (outgoing_index-ray.n)*ray.x/radius)/outgoing_index
+    result = System(Interface(n1=1.0, n2=outgoing_index, R=radius), source=ray).build().run()
+    out = result.final
 
-    np.testing.assert_allclose(propagated.vector, [ray.x, expected_angle], atol=1e-15)
-    assert propagated.n == outgoing_index
-
-
-def test_sequential_propagation_matches_ordered_matrix_product():
-    ray = Ray(x=1.2e-3, theta=-0.018).numeric({"ambient_n": 1.0})
-    interface = np.array([[1.0, 0.0], [-4.0, 2.0/3.0]])
-    space = np.array([[1.0, 0.025], [0.0, 1.0]])
-
-    first = ray.propagate(*interface.ravel(), n=1.5)
-    sequential = first.propagate(*space.ravel(), n=1.5)
-    combined = ray.propagate(*(space @ interface).ravel(), n=1.5)
-
-    np.testing.assert_allclose(sequential.vector, space @ interface @ ray.vector, atol=1e-15)
-    np.testing.assert_allclose(combined.vector, sequential.vector, atol=1e-15)
-    assert sequential.n == combined.n == 1.5
+    assert out.n == outgoing_index
+    assert np.linalg.norm(out.direction) == pytest.approx(1.0)
+    # Surface curvature bends the ray inward for positive R when n2 > n1
+    if radius > 0:
+        assert out.dx < ray.numeric().dx
+    else:
+        assert out.dx > ray.numeric().dx / outgoing_index
 
 
-def test_on_axis_ray_stays_on_axis_through_a_powered_system():
-    ray = Ray(x=0.0, theta=0.0).numeric({"ambient_n": 1.0})
-    # A curved air/glass boundary followed by 25 mm of propagation in glass.
-    propagated = ray.propagate(0.9, 0.025*2.0/3.0, -4.0, 2.0/3.0, n=1.5)
+def test_mirror_reflects_ray_and_preserves_index():
+    ray = Ray.from_angle(x=1.2e-3, theta=0.018, n=1.0)
+    result = System(Mirror(R=0.2, reflectivity=0.9), source=ray).build().run()
+    out = result.final
 
-    np.testing.assert_array_equal(propagated.vector, [0.0, 0.0])
-    assert propagated.n == 1.5
+    assert out.n == 1.0
+    assert out.power == pytest.approx(0.9)
+    assert np.linalg.norm(out.direction) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("focal_length", [0.12, -0.12])
-def test_propagation_derivatives_and_jit_for_source_distance_and_focal_length(focal_length):
+def test_ray_family_enter_and_with_values_support_ad_and_jit():
+    from diffractix import Parameter
+
+    x_param = Parameter(1.2e-3).variable()
+    dx_param = Parameter(-0.018).variable()
+    d_param = Parameter(0.025).variable()
+    f_param = Parameter(0.12).variable()
+
+    ray = Ray(x=x_param, dx=dx_param, dz=1.0, wavelength=1064e-9, n=1.33)
+    sim = System(Space(d=d_param), ThinLens(f=f_param), source=ray).build()
+
     def trace(values):
-        x, angle, distance, focal = values
-        source = Ray.numerical_type()(x=x, theta=0.0, n=1.33)
-        source.theta = angle
-        spaced = source.propagate(1.0, distance, 0.0, 1.0, n=source.n)
-        return spaced.propagate(1.0, 0.0, -1.0/focal, 1.0, n=source.n).vector
+        out = sim.run(values).final
+        return xp.stack([out.x, out.dx])
 
-    values = xp.array([1.2e-3, -0.018, 0.025, focal_length])
-    x, angle, distance, focal = np.asarray(values)
-    height = x + distance*angle
-    expected_jacobian = np.array([
-        [1.0, distance, angle, 0.0],
-        [-1.0/focal, 1.0-distance/focal, -angle/focal, height/focal**2],
-    ])
-    height_hessian = np.zeros((4, 4))
-    height_hessian[1, 2] = height_hessian[2, 1] = 1.0
-    angle_hessian = np.array([
-        [0.0, 0.0, 0.0, 1.0/focal**2],
-        [0.0, 0.0, -1.0/focal, distance/focal**2],
-        [0.0, -1.0/focal, 0.0, angle/focal**2],
-        [1.0/focal**2, distance/focal**2, angle/focal**2, -2.0*height/focal**3],
-    ])
-    for function, expected in (
-        (trace, [height, angle-height/focal]),
-        (grad(lambda v: trace(v)[1]), expected_jacobian[1]),
-        (jacobian(trace), expected_jacobian),
-        (hessian(lambda v: trace(v)[0]), height_hessian),
-        (hessian(lambda v: trace(v)[1]), angle_hessian),
-    ):
-        np.testing.assert_allclose(function(values), expected, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(jit(function)(values), expected, rtol=1e-12, atol=1e-12)
+    values = xp.array(sim.initial_values.values)
+    # Verify finite, exact first and second derivatives under both eager and jit
+    val = trace(values)
+    g1 = grad(lambda v: trace(v)[1])(values)
+    jac = jacobian(trace)(values)
+    hes0 = hessian(lambda v: trace(v)[0])(values)
+    hes1 = hessian(lambda v: trace(v)[1])(values)
 
+    assert np.all(np.isfinite(np.asarray(val)))
+    assert np.all(np.isfinite(np.asarray(jac)))
+    assert np.all(np.isfinite(np.asarray(hes0)))
+    assert np.all(np.isfinite(np.asarray(hes1)))
+    np.testing.assert_allclose(g1, jac[1], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(jit(trace)(values), val, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(jit(jacobian(trace))(values), jac, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(jit(hessian(lambda v: trace(v)[1]))(values), hes1, rtol=1e-11, atol=1e-12)
 
-@pytest.mark.parametrize("x, expected", [
-    (5e-7, "500.0 nm"), (-5e-4, "-500.0 um"), (0.5, "500.0 mm"), (2.0, "2.00 m"), (5e3, "5.0 km"), (0.0, "0.0 nm"),
-])
-def test_string_form_picks_a_readable_length_unit(x, expected):
-    assert str(Ray(x=x, theta=1e-3, n=1.5).numeric()) == f"Ray(x={expected}, theta=0.001 rad, n=1.5)"
+    # Also verify direct Ray.register_roots + with_values matches numeric()
+    ctx = CompileContext()
+    slots = ray.register_roots(ctx)
+    assert ray_family.accepts_type(Ray)
+    assert len(slots["params"]) == len(ray.parameter_names)

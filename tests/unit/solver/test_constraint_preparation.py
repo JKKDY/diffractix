@@ -12,7 +12,7 @@ from diffractix.solver.constraint import prepare_constraints
 def make_solver():
     first = Parameter(1.0).variable()
     second = Parameter(2.0).variable()
-    system = System(Space(d=first + second), source=Ray(x=0, theta=0, n=1))
+    system = System(Space(d=first + second, label="gap"), source=Ray(x=0, dx=0, dz=1, n=1))
     system.require(second - first >= 0)
     return Solver(system.build()), first, second
 
@@ -26,7 +26,7 @@ def test_preparation_fuses_system_and_solver_graphs_with_canonical_indices():
     theta[program.parameter_indices[id(first)]] = 3.0
     theta[program.parameter_indices[id(second)]] = 5.0
     assert program.evaluate(theta) == (2.0, 8.0, -7.0)
-    assert [item.label for item in descriptors] == [None, None, "solver"]
+    assert [item.label for item in descriptors] == [None, "gap: d >= 0", "solver"]
     assert descriptors[-1].upper_bound == 1
     assert callables == ()
 
@@ -59,7 +59,7 @@ def test_preparation_rejects_unregistered_parameters_and_unresolved_symbols():
 def test_traces_simulation_and_solver_callables_and_keeps_dynamic_order():
     parameter = Parameter(0.1).variable()
     space = Space(d=parameter)
-    system = System(space, source=Ray(x=1.0, theta=2.0, n=1.0))
+    system = System(space, source=Ray(x=1.0, dx=2.0, dz=1.0, n=1.0))
     system.require(Constraint(lambda result: result[space].after.x, lower_bound=0, label="system"))
     solver = Solver(system.build())
     solver.require(
@@ -73,7 +73,7 @@ def test_traces_simulation_and_solver_callables_and_keeps_dynamic_order():
     z_end = ResultSymbolKey(ResultSymbolKind.Z_END, 0)
     assert list(program.runtime_symbols) == [after, final, z_end]
     assert program.evaluate([0.2], {after: 1.4, final: 1.4, z_end: 0.2}) == pytest.approx((1.4, 0.2, 2.8, 0.4))
-    assert [item.label for item in descriptors] == ["system", None, "traced", "position"]
+    assert [item.label for item in descriptors] == ["system", f"{space.label}: d >= 0", "traced", "position"]
     assert descriptors[-2].position < callables[0][0] < descriptors[-1].position
     assert callables[0][1].label == "dynamic"
 
@@ -107,7 +107,7 @@ def test_system_callable_is_traced_at_build_and_not_retraced_by_solver():
         calls.append(1)
         return result[space].after.x + parameter
 
-    system = System(space, source=Ray(x=1.0, theta=2.0, n=1.0))
+    system = System(space, source=Ray(x=1.0, dx=2.0, dz=1.0, n=1.0))
     system.require(Constraint(constraint, label="system callable"))
     simulation = system.build()
     assert calls == [1]
@@ -124,7 +124,7 @@ def test_system_callable_is_traced_at_build_and_not_retraced_by_solver():
 
 def test_system_trace_rejects_external_variable_parameters():
     extra = Parameter(1.0).variable()
-    system = System(Space(d=0.1), source=Ray(x=0, theta=0, n=1))
+    system = System(Space(d=0.1), source=Ray(x=0, dx=0, dz=1, n=1))
     system.require(Constraint(lambda result: result.final.x + extra))
     with pytest.raises(ValueError, match="outside the optical model"):
         system.build()
@@ -143,7 +143,7 @@ def test_preparation_is_independent_of_canonical_theta():
 
 def test_solver_constraints_use_simulation_bindings():
     parameter = Parameter(0.1).variable()
-    system = System(Space(d=parameter), source=Ray(x=0, theta=0, n=1))
+    system = System(Space(d=parameter), source=Ray(x=0, dx=0, dz=1, n=1))
     system.bind("distance", parameter)
     simulation = system.build()
     system.bind("distance", 99.0)
