@@ -1,124 +1,223 @@
+"""Base class for optical elements with direct mathematical representations."""
+
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from numbers import Number, Real
+from functools import cache
+from numbers import Real
+from typing import Any, Literal, Self
 
 from ..core.base import OpticalBase
+from ..geometry.symmetry import Symmetry
 from ..graph import InputNode, Node, Parameter, walk_ast
+from .protocols import _is_unset
+
+
+@cache
+def _numerical_element_type(element_type: type) -> type:
+    """Create lightweight numerical subclass without InputNode wrapping."""
+    if element_type.__dict__.get("_is_numerical", False):
+        return element_type
+    return type(
+        f"Numerical{element_type.__name__}",
+        (element_type,),
+        {
+            "__module__": element_type.__module__,
+            "_is_numerical": True,
+            "__setattr__": object.__setattr__,
+            "parameter_names": property(lambda self: ()),
+        },
+    )
+
 
 @dataclass(eq=False, kw_only=True)
-class OpticalElement(OpticalBase, ABC):
-    """Base class for elements: optical components described by a ray-transfer (ABCD) matrix and a length.
+class OpticalElement(OpticalBase):
+    """Base class for optical elements.
 
-    Notes
-    -----
-    To write a custom element, subclass it with ``@dataclass(eq=False, kw_only=True)``,
-    declare parameters as fields annotated with ``Node``, and implement `matrix`
-    and `element_length`. Override `refractive_index` if the element sets the
-    medium after it. When overriding ``__post_init__``, call
-    ``super().__post_init__()``.
+    Elements declare physical ``Node`` parameters and directly implement
+    whichever representation protocols they support (:class:`Paraxial2x2`,
+    :class:`Paraxial4x4`, :class:`FieldMask`, :class:`JonesMask`,
+    :class:`PhaseGradient`, :class:`Periodic`).
 
-    Matrices act on ``[x, theta]`` with the physical angle ``theta``, not the
-    reduced angle ``n * theta``.
+    Compilation plumbing (:meth:`register_roots` and :meth:`with_values`) is
+    handled automatically for all ``Node``, ``tuple[Node, ...]``, and nested
+    ``OpticalBase`` (e.g. ``Surface``) fields.
     """
 
     label: str | None = None
 
     def __post_init__(self):
+        if getattr(type(self), "_is_numerical", False):
+            return
         self._init_label(self.label)
 
-
-    # ------------------
-    # ELEMENT PROPERTIES
-    # ------------------
-    @property
-    @abstractmethod
-    def matrix(self):
-        """Ray-transfer matrix: ``((A, B), (C, D))``, with numbers or graph expressions as entries."""
-        raise NotImplementedError
+    # ------------------------------------------------------------------
+    # Structural physical metadata (overridden by Space, Plane, Interface, Mirror, GRIN)
+    # ------------------------------------------------------------------
 
     @property
-    @abstractmethod
-    def element_length(self):
-        """Element length [m]: the distance along the axis the element occupies."""
-        raise NotImplementedError
+    def element_length(self) -> Node | float:
+        """Element length [m] along the optical axis (``0.0`` for thin elements)."""
+        return 0.0
 
-    # ----------
-    # VALIDATION
-    # ----------
-    def validate(self):
-        """Check the matrix, length and refractive index before the system is built.
+    @property
+    def medium_in(self) -> Node | None:
+        """Required incoming refractive index, or ``None`` if continuing current medium."""
+        return None
 
-        Raises
-        ------
-        TypeError
-            If an entry, the length or the index has the wrong type.
-        ValueError
-            If the matrix is not 2 x 2.
-        """
-        matrix = self.matrix
-        length = self.element_length
-        refractive_index = self.refractive_index
+    @property
+    def medium_out(self) -> Node | None:
+        """Outgoing refractive index after this element, or ``None`` if unchanged."""
+        return None
 
-        # Validate matrix shape.
-        try:
-            rows = tuple(matrix)
-        except TypeError:
-            raise TypeError("matrix must be a 2x2 structure of Nodes or numeric scalars.") from None
+    @property
+    def refractive_index(self) -> Node | None:
+        """Alias for :attr:`medium_out`."""
+        return self.medium_out
 
-        if len(rows) != 2:
-            raise ValueError(f"matrix must have exactly 2 rows, got {len(rows)}.")
+    @property
+    def symmetries(self) -> Symmetry:
+        """Spatial symmetries preserved by this element."""
+        return Symmetry.NONE
 
-        matrix_entries = []
-        for i, row in enumerate(rows):
-            try:
-                entries = tuple(row)
-            except TypeError:
-                raise TypeError(f"matrix row {i} must contain exactly 2 entries.") from None
+    @property
+    def is_probe(self) -> bool:
+        """Whether this element acts as a named observation probe under ``record='probes'``."""
+        return False
 
-            if len(entries) != 2:
-                raise ValueError(f"matrix row {i} must contain exactly 2 entries, got {len(entries)}.")
+    @property
+    def is_propagation(self) -> bool:
+        """Whether this element represents homogeneous free-space propagation."""
+        return False
 
-            for j, value in enumerate(entries):
-                if not isinstance(value, Node) and (
-                    isinstance(value, bool) or not isinstance(value, Number)
-                ):
-                    raise TypeError(
-                        f"matrix[{i}][{j}] must be a Node or numeric scalar, "
-                        f"got {type(value).__name__}."
+    @property
+    def reflects_axis(self) -> bool:
+        """Whether this element reflects the optical axis for downstream placements."""
+        return False
+
+    @property
+    def interface_branch(self) -> Literal["t", "r"] | None:
+        """``'t'`` for refractive interface, ``'r'`` for reflective surface, else ``None``."""
+        return None
+
+    # ------------------------------------------------------------------
+    # Automatic Node -> optics_program compilation hooks
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def numerical_type(cls) -> type[Self]:
+        """Return the lightweight numerical subclass for this element."""
+        return _numerical_element_type(cls)
+
+    def register_roots(self, ctx: Any) -> dict[str, Any]:
+        """Register all ``Node``, ``tuple[Node, ...]``, and nested ``OpticalBase`` roots on ``ctx``."""
+        slots: dict[str, Any] = {}
+        param_set = set(self.parameter_names)
+        for key, val in self.__dict__.items():
+            if key in ("_constraints", "label"):
+                continue
+            if key in param_set:
+                if val is None:
+                    slots[key] = None
+                elif isinstance(val, tuple):
+                    slots[key] = tuple(
+                        None if _is_unset(h) else ctx.add_root(h) for h in val
                     )
-                matrix_entries.append(value)
+                else:
+                    slots[key] = None if _is_unset(val) else ctx.add_root(val)
+            elif hasattr(val, "register_roots") and callable(val.register_roots):
+                slots[key] = ("nested", val, val.register_roots(ctx))
+        return slots
 
-        # Validate physical length.
-        if not isinstance(length, Node) and (
-            isinstance(length, bool) or not isinstance(length, Real)
-        ):
-            raise TypeError(
-                f"element_length must be a Node or real numeric scalar, got {type(length).__name__}."
-            )
+    def with_values(self, slots: dict[str, Any], values: tuple[Any, ...]) -> Self:
+        """Construct a lightweight numeric copy bound to evaluated ``values`` without re-running ``__post_init__``."""
+        num_cls = self.numerical_type()
+        inst = object.__new__(num_cls)
+        object.__setattr__(inst, "_constraints", ())
+        object.__setattr__(inst, "label", self.label)
+        for key, val in self.__dict__.items():
+            if key in ("_constraints", "label") or key in slots:
+                continue
+            object.__setattr__(inst, key, val)
+        for key, slot in slots.items():
+            if slot is None:
+                object.__setattr__(inst, key, None)
+            elif isinstance(slot, tuple) and len(slot) == 3 and slot[0] == "nested":
+                _, obj, sub_slots = slot
+                object.__setattr__(inst, key, obj.with_values(sub_slots, values))
+            elif isinstance(slot, tuple):
+                object.__setattr__(
+                    inst, key, tuple(None if s is None else values[s] for s in slot)
+                )
+            else:
+                object.__setattr__(inst, key, values[slot])
+        return inst
 
-        # Validate refractive index.
-        if refractive_index is not None and not isinstance(refractive_index, Node) and (
-            isinstance(refractive_index, bool) or not isinstance(refractive_index, Real)
-        ):
-            raise TypeError(
-                "refractive_index must be a Node, real numeric scalar, "
-                f"or None; got {type(refractive_index).__name__}."
-            )
+    def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
+        """Return a numerical copy evaluated at current parameter values without re-running ``__post_init__``."""
+        if getattr(type(self), "_is_numerical", False):
+            return self
+        b = bindings or {}
+        num_cls = self.numerical_type()
+        inst = object.__new__(num_cls)
+        object.__setattr__(inst, "_constraints", ())
+        object.__setattr__(inst, "label", self.label)
+        param_set = set(self.parameter_names)
+        for key, val in self.__dict__.items():
+            if key in ("_constraints", "label"):
+                continue
+            if key in param_set:
+                if val is None:
+                    object.__setattr__(inst, key, None)
+                elif isinstance(val, tuple):
+                    object.__setattr__(
+                        inst,
+                        key,
+                        tuple(None if _is_unset(h) else h.evaluate(bindings=b) for h in val),
+                    )
+                else:
+                    object.__setattr__(
+                        inst,
+                        key,
+                        None if _is_unset(val) else val.evaluate(bindings=b),
+                    )
+            elif hasattr(val, "numeric") and callable(val.numeric):
+                object.__setattr__(inst, key, val.numeric(bindings=b))
+            else:
+                object.__setattr__(inst, key, val)
+        return inst
 
-        # Validate every reachable symbolic dependency.
-        roots = [v for v in (*matrix_entries, length) if isinstance(v, Node)]
-        if isinstance(refractive_index, Node) and not (
-            isinstance(refractive_index, InputNode) and refractive_index.node is None
+    # ------------------------------------------------------------------
+    # Validation & Display
+    # ------------------------------------------------------------------
+
+    def validate(self):
+        """Validate element parameters and reachable symbolic dependencies."""
+        length = self.element_length
+        for name, value in (
+            ("element_length", length),
+            ("medium_in", self.medium_in),
+            ("medium_out", self.medium_out),
         ):
-            roots.append(refractive_index)
+            if _is_unset(value):
+                continue
+            if not isinstance(value, Node) and (
+                isinstance(value, bool) or not isinstance(value, Real)
+            ):
+                raise TypeError(
+                    f"{name} must be a Node, real numeric scalar, or None; "
+                    f"got {type(value).__name__}."
+                )
+
+        roots = [
+            v for v in (length, self.medium_in, self.medium_out)
+            if isinstance(v, Node) and not (isinstance(v, InputNode) and v.node is None)
+        ]
+        for handle in self.parameters:
+            if isinstance(handle, Node) and not (isinstance(handle, InputNode) and handle.node is None):
+                roots.append(handle)
         tuple(walk_ast(roots))
 
-
-    # -------
-    # DISPLAY
-    # -------
     def __str__(self):
         """Return a readable summary: type, label, length and parameters."""
         def current_value(value):
@@ -131,11 +230,7 @@ class OpticalElement(OpticalBase, ABC):
                 return value
             return None
 
-        length = current_value(self.element_length)
-        length_string = "?" if length is None else f"{length:.4g}"
-        parameter_details = []
-
-        for name, handle in zip(self.parameter_names, self.parameters):
+        def format_handle(handle):
             value = current_value(handle)
             value_string = "?" if value is None else f"{value:.4g}"
             node = handle.node
@@ -143,7 +238,21 @@ class OpticalElement(OpticalBase, ABC):
                 status = "VAR" if node.is_variable else "FIX"
             else:
                 status = "EXPR"
-            parameter_details.append(f"{name}={value_string} [{status}]")
+            return f"{value_string} [{status}]"
+
+        length = current_value(self.element_length)
+        length_string = "?" if length is None else f"{length:.4g}"
+        parameter_details = []
+
+        for name in self.parameter_names:
+            attr = getattr(self, name)
+            if attr is None:
+                parameter_details.append(f"{name}=None")
+            elif isinstance(attr, tuple):
+                items = ", ".join(format_handle(h) for h in attr)
+                parameter_details.append(f"{name}=({items})")
+            else:
+                parameter_details.append(f"{name}={format_handle(attr)}")
 
         details = " | ".join(parameter_details)
         return (

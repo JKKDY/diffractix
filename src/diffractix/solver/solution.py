@@ -241,9 +241,11 @@ class Solution:
             constraint_descriptors=constraint_descriptors,
             constraint_program=constraint_program,
             optics_program=simulation._optics_program,
-            optical_stages=simulation._optical_stages,
+            stages=simulation._stages,
             optical_inputs=simulation._optical_inputs,
             bindings=simulation.bindings,
+            probe_frames=simulation._probe_frames,
+            dag_runner=simulation._dag_runner,
         )
 
     @property

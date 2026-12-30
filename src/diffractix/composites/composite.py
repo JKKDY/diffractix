@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Sequence
 from types import MappingProxyType
+from typing import ClassVar
 
 from diffractix.core.base import OpticalBase
 from diffractix.elements.element import OpticalElement
@@ -45,6 +46,8 @@ class CompositeElement(OpticalBase, Sequence):
     >>> float(relay.gap.d.value)
     0.4
     """
+
+    record_internals: ClassVar[bool] = True
 
     # --------------
     # INITIALIZATION

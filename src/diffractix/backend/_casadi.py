@@ -1,4 +1,4 @@
-"""SX tracing and compiled numerical functions for the CasADi backend."""
+"""MX tracing, ca.Callback integration, and compiled numerical functions for the CasADi backend."""
 
 from functools import partial, wraps
 from math import prod
@@ -17,51 +17,66 @@ except ImportError as exc:
         "'pip install \"diffractix[casadi]\"', or select another backend."
     ) from exc
 
-from ._casadi_array import SXArray, TracingError, _Complex, _as_sx, _check_integer_range, _parts, xp
+from ._casadi_array import (
+    MXArray,
+    TracingError,
+    _Array,
+    _Complex,
+    _as_mx,
+    _check_integer_range,
+    _contains_mx,
+    _eval_const,
+    _is_const,
+    _parts,
+    _register_callback,
+    _trace_state,
+    xp,
+)
 
 
 def require(condition, message):
-    if isinstance(condition, SXArray):
+    if isinstance(condition, MXArray):
         if condition.shape:
             raise ValueError("require() needs a scalar condition.")
-        if not condition.data.is_constant():
+        if not _is_const(condition.data):
             return
-        condition = bool(float(condition.data))
+        condition = bool(float(_eval_const(condition.data).item()))
     if not bool(condition):
         raise ValueError(message)
 
 
 def _signature(arg):
-    if isinstance(arg, (SXArray, _Complex)):
+    if isinstance(arg, (MXArray, _Complex)):
         return arg.shape, arg.dtype
     array = np.asarray(arg)
     if array.dtype.kind not in "bifuc":
-        raise TracingError(f"SX inputs must be numerical, got dtype {array.dtype}.")
+        raise TracingError(f"CasADi MX inputs must be numerical, got dtype {array.dtype}.")
     return array.shape, array.dtype
 
 
 def _symbol(index, shape, dtype):
-    symbol = ca.SX.sym(f"arg{index}", prod(shape))
+    size = prod(shape)
+    symbol = ca.MX.sym(f"arg{index}", size, 1)
     if dtype.kind == "c":
-        imag = ca.SX.sym(f"arg{index}_imag", prod(shape))
+        imag = ca.MX.sym(f"arg{index}_imag", size, 1)
         real_dtype = np.empty((), dtype=dtype).real.dtype
-        return (symbol, imag), _Complex(SXArray(symbol, shape, real_dtype), SXArray(imag, shape, real_dtype))
-    return (symbol,), SXArray(symbol, shape, dtype)
+        return (symbol, imag), _Complex(MXArray(symbol, shape, real_dtype), MXArray(imag, shape, real_dtype))
+    return (symbol,), MXArray(symbol, shape, dtype)
 
 
 def _output(value):
     shape, dtype = _signature(value)
     if dtype.kind == "c":
         real, imag = _parts(value)
-        return [_as_sx(real, shape).data, _as_sx(imag, shape).data], shape, dtype
-    return [_as_sx(value, shape).data], shape, dtype
+        return [_as_mx(real, shape).data, _as_mx(imag, shape).data], shape, dtype
+    return [_as_mx(value, shape).data], shape, dtype
 
 
 def _input(value, shape, dtype):
     if dtype.kind == "c":
         return [entry for part in _parts(value) for entry in _input(part, shape, np.dtype(float))]
-    if isinstance(value, SXArray):
-        return [_as_sx(value, shape).data]
+    if isinstance(value, MXArray):
+        return [_as_mx(value, shape).data]
     if dtype.kind in "iu":
         _check_integer_range(np.asarray(value))
     if shape == ():
@@ -76,8 +91,8 @@ def _result(values, shape, dtype, symbolic):
     if symbolic:
         if dtype.kind == "c":
             real_dtype = np.empty((), dtype=dtype).real.dtype
-            return _Complex(SXArray(values[0], shape, real_dtype), SXArray(values[1], shape, real_dtype))
-        return SXArray(values[0], shape, dtype)
+            return _Complex(MXArray(values[0], shape, real_dtype), MXArray(values[1], shape, real_dtype))
+        return MXArray(values[0], shape, dtype)
     if dtype.kind == "c":
         real, imag = (value.full().reshape(shape) for value in values)
         if not shape:
@@ -116,12 +131,20 @@ class _Transforms:
                     inputs, arg = _symbol(index, *entry)
                     symbols.extend(inputs)
                     args.append(arg)
-            output = function(*args)
-            traces[key] = symbols, args, _output(output)
+            prev_callbacks = getattr(_trace_state, "callbacks", None)
+            collected = []
+            _trace_state.callbacks = collected
+            try:
+                output = function(*args)
+            finally:
+                _trace_state.callbacks = prev_callbacks
+            if prev_callbacks is not None:
+                prev_callbacks.extend(collected)
+            traces[key] = symbols, args, _output(output), collected
         return traces[key]
 
     def compile(self, function, kind, argnum, signature, static):
-        symbols, inputs, (outputs, shape, dtype) = self.trace(function, signature, static)
+        symbols, inputs, (outputs, shape, dtype), callbacks = self.trace(function, signature, static)
         if kind != "jit":
             arg_shape, arg_dtype = signature[argnum]
             if arg_dtype.kind != "f" or dtype.kind not in "fiu":
@@ -138,7 +161,7 @@ class _Transforms:
                 outputs, shape = [ca.vec(ca.hessian(output, x)[0].T)], arg_shape + arg_shape
             dtype = arg_dtype
         callback = ca.Function("diffractix", symbols, outputs, {"allow_free": True})
-        return callback, shape, dtype, callback.has_free()
+        return callback, symbols, outputs, shape, dtype, callback.has_free(), callbacks
 
     def transform(self, function, kind, argnum=0, static_argnums=()):
         if kind == "jit" and not static_argnums and getattr(function, "_casadi_compiled", False):
@@ -153,7 +176,7 @@ class _Transforms:
         def compiled(*args):
             if static_argnums:
                 static = tuple((i, args[i]) for i in range(len(args))
-                               if i in static_argnums or i-len(args) in static_argnums)
+                               if i in static_argnums or i - len(args) in static_argnums)
                 static_indices = {i for i, _ in static}
                 signature = tuple(None if i in static_indices else _signature(arg)
                                   for i, arg in enumerate(args))
@@ -171,10 +194,18 @@ class _Transforms:
                     if entry is None:
                         entry = self.compile(function, kind, argnum, signature, static)
                         functions[key] = entry
-            callback, shape, dtype, has_free = entry
-            symbolic = any(isinstance(arg, (SXArray, _Complex)) for arg in args)
-            if not symbolic and has_free:
-                raise TracingError("Cannot evaluate an SX function that captures a traced value.")
+            callback, symbols, outputs, shape, dtype, has_free, _callbacks = entry
+            symbolic = any(isinstance(arg, (MXArray, _Complex)) for arg in args)
+            if has_free:
+                if not symbolic and getattr(_trace_state, "callbacks", None) is None:
+                    raise TracingError("Cannot evaluate a CasADi MX function that captures a traced value.")
+                mx_vals = [
+                    value if isinstance(value, ca.MX) else ca.MX(value)
+                    for arg, spec in zip(args, signature) if spec is not None
+                    for value in _input(arg, *spec)
+                ]
+                sub_outs = list(ca.substitute(outputs, symbols, mx_vals)) if symbols else list(outputs)
+                return _result(sub_outs, shape, dtype, True)
             values = [value for arg, spec in zip(args, signature) if spec is not None
                       for value in _input(arg, *spec)]
             return _result(callback.call(values), shape, dtype, symbolic)
@@ -190,16 +221,22 @@ class _OpticalResultTrace:
         _, self.theta = _symbol(0, *_signature(initial_values))
         self._result = None
         self._quantities = {}
+        self._callbacks = []
         self._lock = RLock()
 
     def bindings(self, keys, run, resolve):
         with self._lock:
-            if self._result is None:
-                self._result = run(self.theta)
-            for key in keys:
-                if key not in self._quantities:
-                    # The callback compiles this expression with its own goals.
-                    self._quantities[key] = resolve(key, self._result)
+            prev_callbacks = getattr(_trace_state, "callbacks", None)
+            _trace_state.callbacks = self._callbacks
+            try:
+                if self._result is None:
+                    self._result = run(self.theta)
+                for key in keys:
+                    if key not in self._quantities:
+                        # The callback compiles this expression with its own goals.
+                        self._quantities[key] = resolve(key, self._result)
+            finally:
+                _trace_state.callbacks = prev_callbacks
             return {key: self._quantities[key] for key in keys}
 
 
@@ -225,6 +262,254 @@ def _optical_callback_compiler(cache, initial_values, run, resolve):
 
 def _static_key(static):
     return tuple((index, type(value), value) for index, value in static)
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: custom_vjp via ca.Callback on MX
+# ---------------------------------------------------------------------------
+
+
+def _probe_value(arg):
+    if isinstance(arg, _Complex):
+        shape = arg.shape
+        re_mx = _as_mx(arg.real, shape)
+        im_mx = _as_mx(arg.imag, shape)
+        if _is_const(re_mx.data) and _is_const(im_mx.data):
+            re = _eval_const(re_mx.data).reshape(shape)
+            im = _eval_const(im_mx.data).reshape(shape)
+            return (re + 1j * im).astype(arg.dtype, copy=False)
+        return np.full(shape, 0.5 + 0.25j, dtype=arg.dtype)
+    if isinstance(arg, MXArray):
+        if _is_const(arg.data):
+            return _eval_const(arg.data).reshape(arg.shape).astype(arg.dtype, copy=False)
+        return np.full(arg.shape, 0.5, dtype=arg.dtype)
+    return arg
+
+
+def _pack_concrete_outputs(out, out_is_tuple, out_specs):
+    items = out if out_is_tuple else (out,)
+    cols = []
+    for item, (shape, _dtype, is_complex) in zip(items, out_specs):
+        arr = np.asarray(item)
+        if arr.shape != shape:
+            arr = np.broadcast_to(arr, shape)
+        if is_complex:
+            cols.append(np.real(arr).astype(float, copy=False).reshape(-1, 1))
+            cols.append(np.imag(arr).astype(float, copy=False).reshape(-1, 1))
+        else:
+            cols.append(np.real(arr).astype(float, copy=False).reshape(-1, 1))
+    return cols
+
+
+def _unpack_dm_inputs(dm_args, arg_entries):
+    reconstructed = []
+    slot = 0
+    for is_traced, spec in arg_entries:
+        if not is_traced:
+            reconstructed.append(spec)
+            continue
+        shape, dtype, is_complex = spec
+        if is_complex:
+            re = np.asarray(dm_args[slot], dtype=float).reshape(shape)
+            im = np.asarray(dm_args[slot + 1], dtype=float).reshape(shape)
+            slot += 2
+            reconstructed.append((re + 1j * im).astype(dtype, copy=False))
+        else:
+            arr = np.asarray(dm_args[slot], dtype=float).reshape(shape)
+            slot += 1
+            reconstructed.append(arr.astype(dtype, copy=False))
+    return reconstructed
+
+
+class _CustomVJPReverse(ca.Callback):
+    def __init__(self, name, fwd, bwd, arg_entries, in_sizes, out_is_tuple, out_specs, out_sizes, nadj, opts):
+        ca.Callback.__init__(self)
+        self.fwd = fwd
+        self.bwd = bwd
+        self.arg_entries = arg_entries
+        self.in_sizes = in_sizes
+        self.out_is_tuple = out_is_tuple
+        self.out_specs = out_specs
+        self.out_sizes = out_sizes
+        self.n_in_p = len(in_sizes)
+        self.n_out_p = len(out_sizes)
+        self.nadj = nadj
+        self.construct(name, opts)
+
+    def get_n_in(self):
+        return self.n_in_p + 2 * self.n_out_p
+
+    def get_n_out(self):
+        return self.n_in_p
+
+    def get_sparsity_in(self, i):
+        if i < self.n_in_p:
+            return ca.Sparsity.dense(self.in_sizes[i], 1)
+        off = i - self.n_in_p
+        if off < self.n_out_p:
+            return ca.Sparsity.dense(self.out_sizes[off], 1)
+        return ca.Sparsity.dense(self.out_sizes[off - self.n_out_p], self.nadj)
+
+    def get_sparsity_out(self, i):
+        return ca.Sparsity.dense(self.in_sizes[i], self.nadj)
+
+    def eval(self, arg):
+        primal_args = _unpack_dm_inputs(arg[: self.n_in_p], self.arg_entries)
+        _, res = self.fwd(*primal_args)
+
+        adj_mats = [np.asarray(arg[self.n_in_p + self.n_out_p + j], dtype=float) for j in range(self.n_out_p)]
+        out_cols = [np.zeros((sz, self.nadj), dtype=float) for sz in self.in_sizes]
+
+        for k in range(self.nadj):
+            # Reconstruct output cotangent in real-bilinear convention (Autograd/JAX):
+            # g_bilin = dL/du - 1j * dL/dv.
+            cot_items = []
+            slot = 0
+            for shape, dtype, is_complex in self.out_specs:
+                if is_complex:
+                    re = adj_mats[slot][:, k].reshape(shape)
+                    im = adj_mats[slot + 1][:, k].reshape(shape)
+                    slot += 2
+                    cot_items.append((re - 1j * im).astype(dtype, copy=False))
+                else:
+                    val = adj_mats[slot][:, k].reshape(shape)
+                    slot += 1
+                    cot_items.append(val.astype(dtype, copy=False))
+            cotangent = tuple(cot_items) if self.out_is_tuple else cot_items[0]
+
+            grads = self.bwd(res, cotangent)
+            if not isinstance(grads, tuple):
+                grads = (grads,)
+
+            in_slot = 0
+            for g_arg, (is_traced, spec) in zip(grads, self.arg_entries):
+                if not is_traced:
+                    continue
+                shape, _dtype, is_complex = spec
+                if g_arg is None:
+                    in_slot += 2 if is_complex else 1
+                    continue
+                g_arr = np.asarray(g_arg)
+                if g_arr.shape != shape:
+                    g_arr = np.broadcast_to(g_arr, shape)
+                if is_complex:
+                    # Convert real-bilinear cotangent back to CasADi (dL/dx, dL/dy):
+                    # dL/dx = Re(g_bilin), dL/dy = -Im(g_bilin).
+                    out_cols[in_slot][:, k] = np.real(g_arr).ravel()
+                    out_cols[in_slot + 1][:, k] = -np.imag(g_arr).ravel()
+                    in_slot += 2
+                else:
+                    out_cols[in_slot][:, k] = np.real(g_arr).ravel()
+                    in_slot += 1
+
+        return out_cols
+
+
+class _CustomVJPCallback(ca.Callback):
+    def __init__(self, fun, fwd, bwd, arg_entries, out_is_tuple, out_specs):
+        ca.Callback.__init__(self)
+        self.fun = fun
+        self.fwd = fwd
+        self.bwd = bwd
+        self.arg_entries = arg_entries
+        self.out_is_tuple = out_is_tuple
+        self.out_specs = out_specs
+        self.in_sizes = []
+        for is_traced, spec in arg_entries:
+            if is_traced:
+                shape, _dtype, is_complex = spec
+                sz = prod(shape)
+                self.in_sizes.extend([sz, sz] if is_complex else [sz])
+        self.out_sizes = []
+        for shape, _dtype, is_complex in out_specs:
+            sz = prod(shape)
+            self.out_sizes.extend([sz, sz] if is_complex else [sz])
+        self._refs = []
+        self.construct(f"diffractix_vjp_{id(self)}", {})
+
+    def get_n_in(self):
+        return len(self.in_sizes)
+
+    def get_n_out(self):
+        return len(self.out_sizes)
+
+    def get_sparsity_in(self, i):
+        return ca.Sparsity.dense(self.in_sizes[i], 1)
+
+    def get_sparsity_out(self, i):
+        return ca.Sparsity.dense(self.out_sizes[i], 1)
+
+    def eval(self, arg):
+        concrete_args = _unpack_dm_inputs(arg, self.arg_entries)
+        out = self.fun(*concrete_args)
+        return _pack_concrete_outputs(out, self.out_is_tuple, self.out_specs)
+
+    def has_reverse(self, nadj):
+        return True
+
+    def get_reverse(self, nadj, name, inames, onames, opts):
+        rev = _CustomVJPReverse(
+            name, self.fwd, self.bwd, self.arg_entries, self.in_sizes,
+            self.out_is_tuple, self.out_specs, self.out_sizes, nadj, opts,
+        )
+        self._refs.append(rev)
+        return rev
+
+
+def custom_vjp(fun, fwd, bwd):
+    @wraps(fun)
+    def wrapped(*args):
+        if not _contains_mx(args):
+            return fun(*args)
+
+        arg_entries = []
+        mx_inputs = []
+        probe_args = []
+        for arg in args:
+            if isinstance(arg, _Array):
+                shape = arg.shape
+                dtype = arg.dtype
+                is_complex = isinstance(arg, _Complex)
+                arg_entries.append((True, (shape, dtype, is_complex)))
+                if is_complex:
+                    re, im = _parts(arg)
+                    mx_inputs.extend([_as_mx(re, shape).data, _as_mx(im, shape).data])
+                else:
+                    mx_inputs.append(_as_mx(arg, shape).data)
+                probe_args.append(_probe_value(arg))
+            else:
+                arg_entries.append((False, arg))
+                probe_args.append(arg)
+
+        probe_out = fun(*probe_args)
+        out_is_tuple = isinstance(probe_out, tuple)
+        probe_items = probe_out if out_is_tuple else (probe_out,)
+        out_specs = []
+        for item in probe_items:
+            arr = np.asarray(item)
+            out_specs.append((arr.shape, arr.dtype, arr.dtype.kind == "c"))
+
+        cb = _register_callback(_CustomVJPCallback(fun, fwd, bwd, arg_entries, out_is_tuple, out_specs))
+        mx_outputs = cb.call(mx_inputs)
+
+        wrapped_outs = []
+        slot = 0
+        for shape, dtype, is_complex in out_specs:
+            if is_complex:
+                real_dtype = np.empty((), dtype=dtype).real.dtype
+                wrapped_outs.append(
+                    _Complex(
+                        MXArray(mx_outputs[slot], shape, real_dtype),
+                        MXArray(mx_outputs[slot + 1], shape, real_dtype),
+                    )
+                )
+                slot += 2
+            else:
+                wrapped_outs.append(MXArray(mx_outputs[slot], shape, dtype))
+                slot += 1
+        return tuple(wrapped_outs) if out_is_tuple else wrapped_outs[0]
+
+    return wrapped
 
 
 _transforms = _Transforms()
@@ -254,6 +539,7 @@ def _load_casadi() -> _Backend:
         jacobian=jacobian,
         hessian=hessian,
         jit=jit,
+        custom_vjp=custom_vjp,
         require=require,
         tracing_errors=(TracingError,),
         optical_callback_compiler=_optical_callback_compiler,

@@ -1,52 +1,34 @@
-"""
-Defines the Thin Lens element.
-"""
+"""Ideal thin spherical lens element."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
-from .element import OpticalElement
+import numpy as np
+
+from ..backend import xp
+from ..geometry.symmetry import Symmetry
 from ..graph import Node
+from .element import OpticalElement
+from .protocols import abcd_4x4_from_2x2
 
 
 @dataclass(eq=False, kw_only=True)
 class ThinLens(OpticalElement):
-    """An ideal thin lens.
-
-    Parameters
-    ----------
-    f : float or Node
-        Focal length [m]: positive for a converging lens, negative for a diverging
-        one. Must not be zero.
-    label : str, optional
-        Name used in results and messages. Defaults to an automatic name such as
-        ``"ThinLens1"``.
-
-    Raises
-    ------
-    ValueError
-        If `f` is zero when the system is built.
-
-    Examples
-    --------
-    A ray parallel to the axis crosses it one focal length behind the lens:
-
-    >>> from diffractix import Ray, Space, System, ThinLens
-    >>> from diffractix.units import mm
-    >>> system = System(ThinLens(f=100 * mm), Space(d=100 * mm), source=Ray(x=1 * mm, theta=0))
-    >>> round(float(system.build().run().final.x) / mm, 9)
-    0.0
-    """
+    """An ideal thin spherical lens with focal length ``f`` [m]."""
 
     f: Node
 
-    def validate(self):
-        """Check the element, and that the focal length is not zero.
+    @property
+    def band_limited(self) -> bool:
+        return True
 
-        Raises
-        ------
-        ValueError
-            If `f` is zero.
-        """
+    @property
+    def symmetries(self) -> Symmetry:
+        return Symmetry.ROTATIONAL | Symmetry.SEPARABLE
+
+    def validate(self):
         super().validate()
         try:
             focal_length = self.f.value
@@ -55,15 +37,17 @@ class ThinLens(OpticalElement):
         if focal_length == 0:
             raise ValueError("ThinLens focal length f must not be zero.")
 
-    @property
-    def matrix(self):
-        """Ray-transfer matrix: ``((1, 0), (-1/f, 1))``."""
-        return (
-            (1.0, 0.0),
-            (-1.0 / self.f, 1.0),
-        )
+    def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+        return (1.0, 0.0, -1.0 / self.f, 1.0)
 
-    @property
-    def element_length(self):
-        """Element length [m]: 0."""
-        return 0.0
+    def paraxial_4x4(self, n: Any, wavelength: Any) -> tuple[Any, Any]:
+        return abcd_4x4_from_2x2(1.0, 0.0, -1.0 / self.f, 1.0)
+
+    def mask(self, x: Any, y: Any, wavelength: Any) -> Any:
+        k = (2.0 * np.pi) / wavelength
+        return xp.exp(-1j * k * (x * x + y * y) / (2.0 * self.f))
+
+    def phase_gradient(self, x: Any, y: Any, wavelength: Any) -> tuple[Any, Any]:
+        k = (2.0 * np.pi) / wavelength
+        factor = -k / self.f
+        return (factor * x, factor * y)

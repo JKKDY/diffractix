@@ -1,43 +1,20 @@
-"""
-Defines the Gradient-Index (GRIN) medium element.
-"""
+"""Parabolic gradient-index (GRIN) medium element."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
-from .element import OpticalElement
+from ..backend import xp
+from ..geometry.symmetry import Symmetry
 from ..graph import Node
+from .element import OpticalElement
+from .protocols import abcd_4x4_from_2x2
 
 
 @dataclass(eq=False, kw_only=True)
 class GRIN(OpticalElement):
-    """A gradient-index (GRIN) medium with a parabolic index profile.
-
-    The index falls off with distance ``r`` from the axis as
-    ``n(r) = n * (1 - (g * r)**2 / 2)``. Rays follow sine-shaped paths about the
-    axis with period ``2 * pi / g``, so the medium acts like a sequence of lenses.
-
-    Parameters
-    ----------
-    d : float or Node
-        Length [m].
-    g : float or Node
-        Gradient constant [1/m].
-    n : float or Node
-        Refractive index on the axis.
-    label : str, optional
-        Name used in results and messages. Defaults to an automatic name such as
-        ``"GRIN1"``.
-
-    Raises
-    ------
-    ValueError
-        If `d` is a negative number.
-
-    Notes
-    -----
-    Requires ``d >= 0`` and ``n > 0``. To enter or leave the medium from a
-    different index, place an `Interface` on each side.
-    """
+    """Parabolic gradient-index medium ``n(r) = n * (1 - 0.5 * g^2 * r^2)`` of length ``d``."""
 
     d: Node
     g: Node
@@ -45,25 +22,37 @@ class GRIN(OpticalElement):
 
     def __post_init__(self):
         super().__post_init__()
-        
-        self.require(self.element_length >= 0)
-        self.require(self.n > 0)
+        if getattr(type(self), "_is_numerical", False):
+            return
+        self.require(self.d >= 0, label=f"{self.label}: d >= 0")
+        self.require(self.g >= 0, label=f"{self.label}: g >= 0")
+        self.require(self.n > 0, label=f"{self.label}: n > 0")
 
     @property
-    def matrix(self):
-        """Ray-transfer matrix: ``((cos(g d), sin(g d) / g), (-g sin(g d), cos(g d)))``."""
-        phase = self.g * self.d
-        return (
-            (phase.cos(), self.d * phase.sinc()),
-            (-self.g * phase.sin(), phase.cos()),
-        )
-
-    @property
-    def element_length(self):
-        """Element length [m]: `d`."""
+    def element_length(self) -> Node:
         return self.d
 
     @property
-    def refractive_index(self):
-        """Refractive index: `n`, the on-axis index inside the medium."""
+    def medium_in(self) -> Node:
         return self.n
+
+    @property
+    def medium_out(self) -> Node:
+        return self.n
+
+    @property
+    def symmetries(self) -> Symmetry:
+        return Symmetry.ROTATIONAL | Symmetry.SEPARABLE
+
+    def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+        gd = self.g * self.d
+        cos_gd = xp.cos(gd)
+        sin_gd = xp.sin(gd)
+        small = xp.abs(self.g) < 1e-12
+        g_safe = xp.where(small, 1.0, self.g)
+        B = xp.where(small, self.d, sin_gd / g_safe)
+        C = -self.g * sin_gd
+        return (cos_gd, B, C, cos_gd)
+
+    def paraxial_4x4(self, n: Any, wavelength: Any) -> tuple[Any, Any]:
+        return abcd_4x4_from_2x2(*self.paraxial_2x2(n, wavelength))

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import copy
+import types
 import weakref
 
 from dataclasses import field, fields, is_dataclass
 from numbers import Complex, Real
-from typing import ClassVar, get_args, get_origin, get_type_hints
+from typing import ClassVar, Union, get_args, get_origin, get_type_hints
 import numpy as np
 
 from diffractix.graph import ComplexParameter, InputNode, Node, Parameter
@@ -70,7 +71,10 @@ class OpticalBase:
     """
 
     _parameter_names: ClassVar[tuple[str, ...] | None] = None
+    _tuple_parameter_names: ClassVar[frozenset[str] | None] = None
+    _optional_tuple_parameter_names: ClassVar[frozenset[str] | None] = None
     _instance_counts: ClassVar[dict[type, int]] = {}
+    _auto_label: ClassVar[bool] = True
     
     def __new__(cls, *args, **kwargs):
         # use __new__ instead of __init__ so subclasses to have to call super().__init__ explicitely 
@@ -90,7 +94,7 @@ class OpticalBase:
         """
         if label is None:
             label = getattr(self, "label", None)
-        if label is None and not getattr(type(self), "_is_numerical", False):
+        if label is None and getattr(type(self), "_auto_label", True) and not getattr(type(self), "_is_numerical", False):
             count = OpticalBase._instance_counts.get(type(self), 0) + 1
             OpticalBase._instance_counts[type(self)] = count
             label = f"{type(self).__name__}{count}"
@@ -113,6 +117,28 @@ class OpticalBase:
             except TypeError:
                 return False
         return any(OpticalBase._annotation_contains_node(arg) for arg in get_args(annotation))
+
+    @staticmethod
+    def _is_tuple_annotation(annotation) -> bool:
+        """Return whether an annotation represents a tuple (or optional tuple) of Nodes."""
+        origin = get_origin(annotation)
+        if origin is tuple or annotation is tuple:
+            return True
+        if origin in (Union, types.UnionType):
+            return any(
+                OpticalBase._is_tuple_annotation(arg)
+                for arg in get_args(annotation)
+                if arg is not type(None)
+            )
+        return False
+
+    @staticmethod
+    def _is_optional_annotation(annotation) -> bool:
+        """Return whether an annotation explicitly allows ``None``."""
+        origin = get_origin(annotation)
+        if origin in (Union, types.UnionType):
+            return type(None) in get_args(annotation)
+        return False
 
 
     @property
@@ -143,6 +169,8 @@ class OpticalBase:
         # traverse in method resolution order (e.g. object -> OpticalBase -> OpticalElement -> ThinLens)
         # we dont use fields() because base classes needn't be dataclasses
         names = []
+        tuple_names = []
+        optional_tuple_names = []
         type_hints = get_type_hints(cls)
 
         for base in reversed(cls.mro()):
@@ -153,14 +181,39 @@ class OpticalBase:
 
                 if name in explicitly_marked_parameters or cls._annotation_contains_node(annotation):
                     names.append(name)
+                    if cls._is_tuple_annotation(annotation):
+                        tuple_names.append(name)
+                        if cls._is_optional_annotation(annotation):
+                            optional_tuple_names.append(name)
 
         cls._parameter_names = tuple(names)
+        cls._tuple_parameter_names = frozenset(tuple_names)
+        cls._optional_tuple_parameter_names = frozenset(optional_tuple_names)
         return cls._parameter_names
 
     @property
     def parameters(self) -> tuple[InputNode, ...]:
         """Parameters: the handle of each parameter, in the order of `parameter_names`."""
-        return tuple(getattr(self, name) for name in self.parameter_names)
+        handles = []
+        for name in self.parameter_names:
+            attr = getattr(self, name)
+            if isinstance(attr, tuple):
+                handles.extend(attr)
+            elif attr is not None:
+                handles.append(attr)
+        return tuple(handles)
+
+    def iter_optical_children(self, _seen: set[int] | None = None):
+        """Yield nested `OpticalBase` objects recursively (cycle-safe)."""
+        if _seen is None:
+            _seen = {id(self)}
+        for value in self.__dict__.values():
+            items = value if isinstance(value, tuple) else (value,)
+            for item in items:
+                if isinstance(item, OpticalBase) and id(item) not in _seen:
+                    _seen.add(id(item))
+                    yield item
+                    yield from item.iter_optical_children(_seen)
 
     @property
     def values(self) -> tuple[float | complex | None, ...]:
@@ -234,11 +287,40 @@ class OpticalBase:
             )
 
         if name in self.parameter_names:
-            handle = self.__dict__.get(name)
-            if isinstance(handle, InputNode):
-                handle.node = convert_value_to_node(name, value)
-                return
-            value = InputNode(convert_value_to_node(name, value))
+            tuple_names = type(self).__dict__.get("_tuple_parameter_names") or frozenset()
+            if name in tuple_names:
+                optional_tuple_names = type(self).__dict__.get("_optional_tuple_parameter_names") or frozenset()
+                if value is None and name in optional_tuple_names:
+                    object.__setattr__(self, name, None)
+                    return
+                if not isinstance(value, (tuple, list)):
+                    raise TypeError(
+                        f"Parameter {self._get_parameter_label(name)!r} must be a tuple or list of "
+                        f"Nodes or numeric scalars; got {type(value).__name__}."
+                    )
+                existing = self.__dict__.get(name)
+                if (
+                    isinstance(existing, tuple)
+                    and len(existing) == len(value)
+                    and all(isinstance(handle, InputNode) for handle in existing)
+                ):
+                    converted = [
+                        convert_value_to_node(f"{name}[{i}]", item)
+                        for i, item in enumerate(value)
+                    ]
+                    for handle, node in zip(existing, converted):
+                        handle.node = node
+                    return
+                value = tuple(
+                    InputNode(convert_value_to_node(f"{name}[{i}]", item))
+                    for i, item in enumerate(value)
+                )
+            else:
+                handle = self.__dict__.get(name)
+                if isinstance(handle, InputNode):
+                    handle.node = convert_value_to_node(name, value)
+                    return
+                value = InputNode(convert_value_to_node(name, value))
         object.__setattr__(self, name, value)
 
     def __deepcopy__(self, memo):
@@ -248,11 +330,14 @@ class OpticalBase:
             object.__setattr__(clone, name, copy.deepcopy(value, memo))
         # Copied Parameters still point at this object as their owner; point them at the copy.
         for name in clone.parameter_names:
-            node = getattr(clone.__dict__.get(name), "node", None)
-            if isinstance(node, Parameter) and node.owner is self:
-                node._owner = weakref.ref(clone)
-            if isinstance(node, ComplexParameter) and node.real.owner is self:
-                node.real._owner = node.imag._owner = weakref.ref(clone)
+            attr = clone.__dict__.get(name)
+            handles = attr if isinstance(attr, tuple) else (attr,)
+            for handle in handles:
+                node = getattr(handle, "node", None)
+                if isinstance(node, Parameter) and node.owner is self:
+                    node._owner = weakref.ref(clone)
+                if isinstance(node, ComplexParameter) and node.real.owner is self:
+                    node.real._owner = node.imag._owner = weakref.ref(clone)
         return clone
 
     def _get_parameter_label(self, name: str) -> str:
@@ -264,10 +349,24 @@ class OpticalBase:
     def _get_parameter_node(self, name: str) -> Parameter | ComplexParameter | None:
         handle = getattr(self, name)
         if not isinstance(handle, InputNode):
-            raise TypeError( f"Parameter {self._get_parameter_label(name)!r} is not an InputNode.")
+            raise TypeError(f"Parameter {self._get_parameter_label(name)!r} is not an InputNode.")
         if isinstance(handle.node, (Parameter, ComplexParameter)):
             return handle.node
         return None
+
+    def _get_parameter_nodes(self, name: str) -> list[Parameter | ComplexParameter | None]:
+        attr = getattr(self, name)
+        tuple_names = type(self).__dict__.get("_tuple_parameter_names") or frozenset()
+        if attr is None and name in tuple_names:
+            return []
+        if isinstance(attr, tuple):
+            nodes = []
+            for i, handle in enumerate(attr):
+                if not isinstance(handle, InputNode):
+                    raise TypeError(f"Parameter {self._get_parameter_label(f'{name}[{i}]')!r} is not an InputNode.")
+                nodes.append(handle.node if isinstance(handle.node, (Parameter, ComplexParameter)) else None)
+            return nodes
+        return [self._get_parameter_node(name)]
 
 
     # -----------
@@ -342,14 +441,14 @@ class OpticalBase:
 
         parameters = []
         for name in names:
-            parameter = self._get_parameter_node(name)
-            if parameter is not None:
-                parameters.append((parameter, bounds.get(name)))
-            elif strict:
-                raise TypeError(
-                    f"Parameter {self._get_parameter_label(name)!r} does not directly contain "
-                    "a Parameter and cannot itself be marked variable."
-                )
+            for parameter in self._get_parameter_nodes(name):
+                if parameter is not None:
+                    parameters.append((parameter, bounds.get(name)))
+                elif strict:
+                    raise TypeError(
+                        f"Parameter {self._get_parameter_label(name)!r} does not directly contain "
+                        "a Parameter and cannot itself be marked variable."
+                    )
 
         components = [
             component for parameter, _ in parameters
@@ -397,14 +496,14 @@ class OpticalBase:
 
         parameters = []
         for name in names:   # validate every name before changing anything
-            parameter = self._get_parameter_node(name)
-            if parameter is not None:
-                parameters.append(parameter)
-            elif strict:
-                raise TypeError(
-                    f"Parameter {self._get_parameter_label(name)!r} does not directly contain "
-                    "a Parameter and cannot itself be marked fixed."
-                )
+            for parameter in self._get_parameter_nodes(name):
+                if parameter is not None:
+                    parameters.append(parameter)
+                elif strict:
+                    raise TypeError(
+                        f"Parameter {self._get_parameter_label(name)!r} does not directly contain "
+                        "a Parameter and cannot itself be marked fixed."
+                    )
                 
         for parameter in parameters:
             parameter.fixed()

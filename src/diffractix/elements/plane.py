@@ -1,34 +1,29 @@
-"""
-Defines the Plane element.
-"""
+"""Named observation plane (probe) element."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
+from ..geometry.symmetry import Symmetry
 from .element import OpticalElement
+from .protocols import abcd_identity_4x4
 
 
 @dataclass(eq=False, kw_only=True)
 class Plane(OpticalElement):
-    """A reference plane: a named position with no effect on the light.
-
-    Use it to read results at a position, or to place targets and constraints there.
-
-    Parameters
-    ----------
-    label : str, optional
-        Name used in results and messages. Defaults to an automatic name such as
-        ``"Plane1"``.
-    """
+    """Named observation plane that leaves the light unchanged."""
 
     @property
-    def matrix(self):
-        """Ray-transfer matrix: the identity."""
-        return (
-            (1.0, 0.0),
-            (0.0, 1.0),
-        )
+    def is_probe(self) -> bool:
+        return True
 
     @property
-    def element_length(self):
-        """Element length [m]: 0."""
-        return 0.0
+    def symmetries(self) -> Symmetry:
+        return Symmetry.UNIFORM
+
+    def paraxial_2x2(self, n: Any, wavelength: Any) -> tuple[Any, Any, Any, Any]:
+        return (1.0, 0.0, 0.0, 1.0)
+
+    def paraxial_4x4(self, n: Any, wavelength: Any) -> tuple[Any, Any]:
+        return abcd_identity_4x4()

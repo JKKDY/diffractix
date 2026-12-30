@@ -34,6 +34,11 @@ def _load_jax() -> _Backend:
         if not valid:
             raise ValueError(message)
 
+    def _jax_custom_vjp(fun, fwd, bwd):
+        wrapped = jax.custom_vjp(fun)
+        wrapped.defvjp(fwd, bwd)
+        return wrapped
+
     return _Backend(
         name="jax",
         xp=jnp,
@@ -41,6 +46,7 @@ def _load_jax() -> _Backend:
         jacobian=jax.jacrev,
         hessian=jax.hessian,
         jit=jax.jit,
+        custom_vjp=_jax_custom_vjp,
         require=_jax_require,
         tracing_errors=(
             jax.errors.ConcretizationTypeError,

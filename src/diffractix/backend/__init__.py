@@ -41,6 +41,7 @@ __all__ = [
     "jacobian",
     "hessian",
     "jit",
+    "custom_vjp",
     "require",
     "tracing_errors",
     "configure",
@@ -75,6 +76,7 @@ class _Backend:
     jacobian: Callable[..., Any]
     hessian: Callable[..., Any]
     jit: Callable[..., Any]
+    custom_vjp: Callable[..., Any]
     require:Callable[[Any, str], None]
     # Errors raised when a function uses a traced value where a concrete one is needed.
     tracing_errors: tuple[type[BaseException], ...] = ()
@@ -255,6 +257,35 @@ def jit(fun: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
         # Works with older JAX versions that do not support @jax.jit(options).
         return lambda f: _get_backend().jit(f, **kwargs)
     return _get_backend().jit(fun, **kwargs)
+
+
+def custom_vjp(
+    fun: Callable[..., Any],
+    fwd: Callable[..., tuple[Any, Any]],
+    bwd: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Wrap `fun` with a custom vector-Jacobian product (reverse-mode rule).
+
+    Parameters
+    ----------
+    fun : callable
+        Primal function ``fun(*args) -> output``.
+    fwd : callable
+        Forward rule ``fwd(*args) -> (output, residuals)``.
+    bwd : callable
+        Backward rule ``bwd(residuals, cotangent) -> tuple_of_input_cotangents``.
+
+    Returns
+    -------
+    callable
+        Differentiable function matching `fun`'s signature.
+
+    Raises
+    ------
+    NotImplementedError
+        Under the CasADi backend, which does not support custom VJPs.
+    """
+    return _get_backend().custom_vjp(fun, fwd, bwd)
 
 
 def tracing_errors() -> tuple[type[BaseException], ...]:

@@ -1,17 +1,23 @@
 """Declarative optical inputs and their numerical counterparts."""
 
-from dataclasses import dataclass, fields
+from __future__ import annotations
+
+from abc import ABC
+from dataclasses import dataclass, field, fields
 from functools import cache
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
 from diffractix.core import OpticalBase
-from diffractix.graph import ComplexParameter, Literal, Parameter, Symbol
+from diffractix.geometry import Frame, Symmetry
+from diffractix.graph import ComplexParameter, InputNode, Literal, Node, Parameter, Symbol
+from diffractix.states.family import Family
 
 
 @cache
 def _numerical_type(input_type):
-    """create subclass without parameter wrapping"""
+    """Create a subclass without parameter wrapping."""
     if input_type.__dict__.get("_is_numerical", False):
         return input_type
     return type(
@@ -27,61 +33,105 @@ def _numerical_type(input_type):
 
 
 @dataclass(eq=False, kw_only=True)
-class OpticalState(OpticalBase):
-    """Base class for the light at one position on the optical axis.
+class OpticalState(OpticalBase, ABC):
+    """Neutral root for any light state (geometric or wave)."""
 
-    Fields may be numbers or graph expressions (Parameters, Symbols), which are
-    evaluated when the system is built and run. Results hold numerical copies,
-    made by :meth:`numeric`.
-
-    Notes
-    -----
-    To write a custom input, subclass `ParaxialState` with ``@dataclass``. Fields
-    annotated with ``Node`` (or declared with ``parameter()``) accept numbers or
-    graph expressions, as for elements; other fields stay plain values.
-    """
-
+    n: Node = field(default_factory=lambda: Symbol("ambient_n"))
+    frame: Frame = field(default_factory=Frame.identity)
     label: str | None = None
+    coherence_id: Any = 0
+
+    native_family: ClassVar[Family]
 
     def __post_init__(self):
         self._init_label(self.label)
+        if not getattr(type(self), "_is_numerical", False):
+            if isinstance(self.n, InputNode) and self.n.node is not None:
+                self.require(self.n > 0)
+
+    @property
+    def symmetries(self) -> Symmetry:
+        """Spatial symmetry of this optical state."""
+        return Symmetry.NONE
+
+    def register_roots(self, ctx: Any) -> dict[str, Any]:
+        """Register `frame` and all `Node` parameter roots on `ctx`."""
+        def register_handle(handle: Any) -> int | None:
+            if isinstance(handle, InputNode):
+                return None if handle.node is None else ctx.add_root(handle.node)
+            if isinstance(handle, Node):
+                return ctx.add_root(handle)
+            return None
+
+        frame_slots = self.frame.register_roots(ctx)
+        param_slots: dict[str, int | None | tuple[int | None, ...]] = {}
+        for name in self.parameter_names:
+            attr = getattr(self, name)
+            if isinstance(attr, tuple):
+                param_slots[name] = tuple(register_handle(item) for item in attr)
+            else:
+                param_slots[name] = register_handle(attr)
+        return {"frame": frame_slots, "params": param_slots}
+
+    def with_values(self, slots: dict[str, Any], values: Any) -> Self:
+        """Construct a numerical copy of this state from compiled `values`."""
+        frame = self.frame.with_values(slots["frame"], values)
+        param_slots = slots["params"]
+        kwargs: dict[str, Any] = {}
+        for item in fields(self):
+            if not item.init:
+                continue
+            if item.name == "frame":
+                kwargs["frame"] = frame
+            elif item.name in param_slots:
+                slot = param_slots[item.name]
+                if isinstance(slot, tuple):
+                    kwargs[item.name] = tuple(None if s is None else values[s] for s in slot)
+                else:
+                    kwargs[item.name] = None if slot is None else values[slot]
+            else:
+                kwargs[item.name] = getattr(self, item.name)
+        return self.numerical_type()(**kwargs)
 
     @classmethod
     def numerical_type(cls):
-        """Return the numerical version of this class: the same state, built from numbers instead of graph expressions."""
+        """Return the numerical version of this class: the same state with numeric values instead of graph expressions."""
         return _numerical_type(cls)
 
     def numeric(self, bindings={}):
-        """Return a numerical copy of this state, with every field evaluated now.
-
-        Parameters
-        ----------
-        bindings : Mapping, optional
-            Values for Symbols, by key. Defaults to ``{}``.
-
-        Returns
-        -------
-        OpticalState
-            The same state holding numbers. Parameters use their current values,
-            variable ones included.
-        """
-        # get all fields (including purely numeric ones)
+        """Return a numerical copy of this state, with every field evaluated now."""
         constructor_fields = tuple(item for item in fields(self) if item.init)
-        constructor_names = {field.name for field in constructor_fields}
-        parameters = { name: getattr(self, name) for name in self.parameter_names if name in constructor_names}
+        constructor_names = {item.name for item in constructor_fields}
+        parameters = {
+            name: getattr(self, name)
+            for name in self.parameter_names
+            if name in constructor_names
+        }
 
         values = {}
         for item in constructor_fields:
             if item.name in parameters:
-                handle = parameters[item.name]
-                values[item.name] = None if handle.node is None else handle.evaluate(bindings=bindings)
+                attr = parameters[item.name]
+                if attr is None:
+                    values[item.name] = None
+                elif isinstance(attr, tuple):
+                    values[item.name] = tuple(
+                        None if h.node is None else h.evaluate(bindings=bindings)
+                        for h in attr
+                    )
+                else:
+                    values[item.name] = None if attr.node is None else attr.evaluate(bindings=bindings)
             else:
-                values[item.name] = getattr(self, item.name)
+                value = getattr(self, item.name)
+                if hasattr(value, "numeric"):
+                    values[item.name] = value.numeric(bindings=bindings)
+                else:
+                    values[item.name] = value
 
         return self.numerical_type()(**values)
 
     def _for_display(self):
-        """Return this state as numbers, or None if a field (such as n) has no value yet."""
+        """Return this state as numbers, or None if a field has no value yet."""
         if getattr(type(self), "_is_numerical", False):
             return self
         if any(handle.node is None for handle in self.parameters):
@@ -107,12 +157,33 @@ class OpticalState(OpticalBase):
                 return number(node.value)
             return repr(node)
 
-        handles = dict(zip(self.parameter_names, self.parameters))
+        param_names = set(self.parameter_names)
         parts = []
         for item in fields(self):
-            if not item.init or item.name == "label":
+            if not item.init or item.name in ("label", "frame"):
                 continue
             value = getattr(self, item.name)
-            text = describe(handles[item.name].node) if item.name in handles else number(value)
+            if item.name in param_names:
+                if value is None:
+                    text = "-"
+                elif isinstance(value, tuple):
+                    text = f"({', '.join(describe(h.node) for h in value)})"
+                else:
+                    text = describe(value.node)
+            else:
+                text = number(value)
             parts.append(f"{item.name}={text}")
         return f"{type(self).__name__}({', '.join(parts)})"
+
+
+@dataclass(eq=False, kw_only=True)
+class Beam(OpticalState, ABC):
+    """Optical state with a defined vacuum wavelength."""
+
+    wavelength: Node
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not getattr(type(self), "_is_numerical", False):
+            if isinstance(self.wavelength, InputNode) and self.wavelength.node is not None:
+                self.require(self.wavelength > 0)

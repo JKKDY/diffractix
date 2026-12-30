@@ -1,12 +1,14 @@
-from .result import SimulationResult, SimulationResultView, SimulationResultTracer
-from .simulation import Simulation
-from .info import SimulationStep, SimulationInput
+from .info import CompiledStage, SimulationInput
+from .result import ProbeRecord, SimulationResult, SimulationResultTracer, SimulationResultView
+from .simulation import InitialValues, Simulation
 
 __all__ = [
-    "SimulationResult",
-    "SimulationResultView",
-    "SimulationResultTracer",
+    "CompiledStage",
+    "InitialValues",
+    "ProbeRecord",
     "Simulation",
-    "SimulationStep",
     "SimulationInput",
+    "SimulationResult",
+    "SimulationResultTracer",
+    "SimulationResultView",
 ]

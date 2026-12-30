@@ -1,29 +1,34 @@
+"""Compiled stage and input descriptors for physics-agnostic Simulation execution."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
-from diffractix.states.paraxial_state import ParaxialState
+from diffractix.states.protocols import Diagnostics
+from diffractix.states.state import OpticalState
 
 
 @dataclass(frozen=True)
-class SimulationStep:
-    """Numerical lookup information for one propagation step."""
+class CompiledStage:
+    """One compiled execution stage produced by ``Family.lower``."""
 
-    matrix_indices: tuple[tuple[int, int], tuple[int, int]]
-    length_index: int
-    refractive_index_index: int
+    execute: Callable[[OpticalState, tuple[Any, ...]], tuple[OpticalState, Diagnostics | None]]
+    probe_index: int | None = None
+    record_before: bool = False
+    record_after: bool = False
+    label: str = ""
 
 
 @dataclass(frozen=True)
 class SimulationInput:
     """Construct a numerical input state from compiled graph outputs."""
 
-    initial_state: ParaxialState
-    field_indices: tuple[tuple[str, int], ...]
+    source_state: OpticalState
+    slots: Any
+    initial_state: OpticalState
 
-    def construct(self, values):
-        updates = {
-            name: values[index]
-            for name, index in self.field_indices
-        }
-        return replace(self.initial_state, **updates)
+    def construct(self, values: tuple[Any, ...]) -> OpticalState:
+        """Build a lightweight numerical copy of the source state from ``values``."""
+        return self.source_state.with_values(self.slots, values)

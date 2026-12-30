@@ -1,13 +1,18 @@
-from __future__ import annotations 
+"""Metadata dataclasses for declarative placements and compiled elements/parameters."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from numbers import Real
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from diffractix.core import OpticalBase
+from diffractix.geometry import Frame
 from diffractix.graph import Node, Parameter
 
 if TYPE_CHECKING:
     from diffractix.elements import OpticalElement
+
 
 @dataclass(eq=False, frozen=True)
 class CallSite:
@@ -17,7 +22,7 @@ class CallSite:
     line: int
     call_index: int
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.file}:{self.line}"
 
 
@@ -29,16 +34,12 @@ class ElementData:
     position: int
     type_name: str
     label: str | None
-    # Location inside a top-level composite: (composite label, *attribute names),
-    # for example ("Relay 1", "front"); None for an element added directly and
-    # for generated gaps.
     path: tuple[str, ...] | None
     variable_parameter_ids: frozenset[int]
     parameter_names: tuple[str, ...] = ()
     parameter_indices: tuple[int, ...] = ()
-    # element_id is an id(): holding the element keeps that id from being reused
-    # by an unrelated object while this metadata exists.
     element: OpticalBase | None = field(default=None, repr=False, compare=False)
+    probe_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -49,10 +50,7 @@ class ParameterData:
     lower_bound: float
     upper_bound: float
     parameter_index: int | None
-    # parameter_id is an id(): holding the parameter keeps that id from being
-    # reused by an unrelated Parameter while this metadata exists.
     parameter: Parameter | None = field(default=None, repr=False, compare=False)
-
 
 
 @dataclass(frozen=True)
@@ -72,18 +70,25 @@ class ComplexParameterData:
 
     @property
     def bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        return ((self.real.lower_bound, self.real.upper_bound),
-                (self.imag.lower_bound, self.imag.upper_bound))
+        return (
+            (self.real.lower_bound, self.real.upper_bound),
+            (self.imag.lower_bound, self.imag.upper_bound),
+        )
 
 
 @dataclass(frozen=True)
 class Placement:
-    """An element added to a system, including its requested position and call site."""
+    """An element added to a system, including its requested position/pose and call site."""
 
     element: OpticalBase
     z: Node | Real | None = None
+    x: Node | Real | None = None
+    angle: Node | Real | None = None
+    d: Node | Real | None = None
+    frame: Frame | None = None
+    at: Any = None
     call_site: CallSite | None = None
-    path: tuple[str, ...] | None = None # (composite label, *attribute names) inside a composite
+    path: tuple[str, ...] | None = None
 
     def describe(self, index: int | None = None) -> str:
         element_type = type(self.element).__name__
@@ -103,7 +108,6 @@ class ResolvedPlacement:
     placement: Placement
     refractive_index: Node
 
-    # TODO make sure  ResolvedPlacement.element is used and not ResolvedPlacement.placement.element
     @property
     def element(self) -> OpticalElement:
-        return self.placement.element
+        return self.placement.element  # type: ignore[return-value]
