@@ -6,13 +6,14 @@ never calls show(), so figures can be customised or saved before display.
 
 # --8<-- [start:plots]
 from diffractix import GaussianBeam, Ray, RayBundle, Space, System, ThinLens
+from diffractix.plotting import plot_layout
 from diffractix.units import mm, mrad, nm
 
 
 def make_plots():
     sources = {
-        "Single ray": Ray(x=-0.5 * mm, theta=15 * mrad),
-        "Parallel ray bundle": RayBundle.parallel(radius=1.3 * mm, count=15),
+        "Single ray": Ray.from_angle(x=-0.5 * mm, theta=15 * mrad, wavelength=1064 * nm),
+        "Parallel ray bundle": RayBundle.parallel(radius=1.3 * mm, count=15, wavelength=1064 * nm),
         "Gaussian beam": GaussianBeam.from_waist(w0=0.3 * mm, wavelength=1064 * nm),
     }
     figures = []
@@ -23,8 +24,7 @@ def make_plots():
             Space(d=180 * mm),
             source=source,
         )
-        figure, axes = system.build().run().plot()
-        axes.set_title(title)
+        figure, axes = plot_layout(system.build().run(), title=title)
         figures.append(figure)
     return figures
 # --8<-- [end:plots]

@@ -344,20 +344,21 @@ for lens, position in zip(lenses, positions):
         design(f"  {name}", parameter.value, solution.value(parameter))
 design("AOM crystal thickness", aom.d.value, solution.value(aom.d))
 design("EOM crystal thickness", eom.d.value, solution.value(eom.d))
-design("Total length", initial.z[-1], optimized.z[-1])
+design("Total length", initial[workpiece].frame.z, optimized[workpiece].frame.z)
 
 
 if __name__ == "__main__":
     import numpy as np
     import matplotlib.pyplot as plt
+    from diffractix.plotting import plot_layout
 
     def mark_goals(ax, result):
         """Draw the station target radii and the aperture limits onto a beam plot."""
-        target_z = [float(result[station].z_start) for station, _ in stations]
+        target_z = [float(result[station].frame.z) / mm for station, _ in stations]
         target_w = [radius / mm for _, radius in stations]
         ax.scatter(target_z * 2, target_w + [-w for w in target_w], s=30, facecolors="none",
                    edgecolors="#26323f", linewidths=1.1, zorder=6, label="Target radius")
-        limit_z = [float(result[element].z_start) for element, _ in apertures]
+        limit_z = [float(result[element].frame.z) / mm for element, _ in apertures]
         limit_w = [diameter / 4 / mm for _, diameter in apertures]
         ax.scatter(limit_z * 2, limit_w + [-w for w in limit_w], marker="_", s=90,
                    color="#6b4e3d", linewidths=1.6, zorder=6, label="Aperture limit (D/4)")
@@ -373,17 +374,14 @@ if __name__ == "__main__":
     after_ax.sharey(before_ax)
     figure.suptitle("Multi-station delivery")
 
-    initial.plot(ax=before_ax)
+    plot_layout(initial, ax=before_ax, title=f"Before optimization: {spot_summary(initial)}")
     mark_goals(before_ax, initial)
-    before_ax.set_title(f"Before optimization: {spot_summary(initial)}", loc="left")
     before_ax.set_xlabel("")
 
-    optimized.plot(ax=after_ax)
-    mark_goals(after_ax, optimized)
     verdict = "all requirements met" if solution.feasible else "requirements violated"
-    after_ax.set_title(f"After optimization: {spot_summary(optimized)}, {verdict}", loc="left")
+    plot_layout(optimized, ax=after_ax, title=f"After optimization: {spot_summary(optimized)}, {verdict}")
+    mark_goals(after_ax, optimized)
     # One legend for both beam plots, beside them rather than over the beam.
-    before_ax.get_legend().remove()
     after_ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
 
     # Close-up of the focus: the free-space envelope around the workpiece plane,
@@ -392,7 +390,10 @@ if __name__ == "__main__":
     for result, name, style in ((initial, "Before", dict(color="#9aa3ad", linestyle="--")),
                                 (optimized, "After", dict(color="#df7664"))):
         state = result[workpiece].after
-        w = np.array([float(state.w_at_z(float(offset))) for offset in offsets]) / um
+        w = np.array([
+            float(state.w0 * np.sqrt(1.0 + ((float(offset) - state.z0) / state.z_r) ** 2))
+            for offset in offsets
+        ]) / um
         z = (WORKPIECE_Z + offsets) / mm
         focus_ax.plot(z, w, label=name, **style)
         focus_ax.plot(z, -w, **style)

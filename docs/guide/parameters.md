@@ -28,9 +28,9 @@ print(lens.f.value, lens.f.is_variable, lens.f.bounds)
 the current bound, which is unbounded by default. The starting value must lie within
 the bounds.
 
-Light states have parameters too. A ray's `x`, `theta` and `n` and a Gaussian beam's
-`q`, wavelength and index can all vary. A ray bundle's arrays of heights and angles
-stay fixed.
+Light states have parameters too. A ray's `x`, `y`, `z`, `dx`, `dy`, `dz`, `wavelength`
+and `n` and a Gaussian beam's `Q_inv`, `centroid`, `amplitude`, `wavelength` and `n` can
+all vary. A ray bundle's arrays of positions and directions stay fixed.
 
 ## Complex parameters
 
@@ -44,7 +44,7 @@ from diffractix import ComplexParameter, GaussianBeam
 
 q = ComplexParameter(0.02 + 0.04j, name="source_q")
 q.variable(bounds=((-0.1, 0.1), (0.01, 0.2)))
-beam = GaussianBeam(q=q, wavelength=1e-6, n=1)
+beam = GaussianBeam.from_q(q, wavelength=1e-6, n=1)
 simulation = System(Space(d=0.03), source=beam).build()
 guess = simulation.initial_values
 guess[q] = 0.01 + 0.03j
@@ -57,13 +57,12 @@ print(guess.values.tolist())
 [0.01, 0.03]
 ```
 
-You can also give a complex number directly to a parameter field and call
-`beam.q.variable(bounds=...)`. Assigning `q.real = 0.01` or
-`beam.q.imag = 0.06` updates the existing component's value and keeps its bounds
-and variable status. The declared `beam.q` is a graph handle.
-`beam.numeric().q` and `simulation.run().initial.q` are numerical values.
-Use `GaussianBeam.numerical_type()` when constructing a numerical state from
-backend tracers inside a differentiated function.
+Pass a `ComplexParameter` to `GaussianBeam.from_q(q, ...)` when you want `q` to vary.
+Assigning `q.real = 0.01` or `q.imag = 0.06` updates the existing component's value
+and keeps its bounds and variable status. On the beam itself, `beam.q` is a derived
+property; `beam.numeric().q` and `simulation.run().initial.q` are numerical values.
+Use `GaussianBeam.numerical_type()` when constructing a numerical state from backend
+tracers inside a differentiated function.
 
 Both components have entries in theta and `simulation.parameter_data`.
 `simulation.grouped_parameter_data` shows the pair together for display.
@@ -77,9 +76,11 @@ To use one value in several places, create a `Parameter` and pass it where a num
 expected. It is one design variable, wherever it appears:
 
 ```python
+from diffractix.units import nm
+
 gap = Parameter(20 * mm, name="gap").variable(bounds=(5 * mm, 50 * mm))
 system = System(Space(d=gap), ThinLens(f=100 * mm), Space(d=gap),
-                source=Ray(x=1 * mm, theta=0.0))
+                source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm))
 print(len(system.build().parameter_data))
 ```
 

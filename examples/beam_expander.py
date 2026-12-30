@@ -97,7 +97,7 @@ print(f"  {solution.message}")
 table("Design")
 row("Lens spacing", spacing.d.value, solution.value(spacing.d), mm)
 row("Collimating focal length", lens2.f.value, solution.value(lens2.f), mm)
-row("Optical length", initial.z[-1], optimized.z[-1], mm)
+row("Optical length", initial[output].frame.z, optimized[output].frame.z, mm)
 print(f"Limit: {units.format(MAX_OPTICAL_LENGTH, mm)}")
 
 # --8<-- [start:results]

@@ -124,7 +124,7 @@ for label, parameter in (
     ("Output gap", output_gap.d),
 ):
     row(label, parameter.value, solution.value(parameter), mm)
-row("Package length", initial.z[-1], optimized.z[-1], mm)
+row("Package length", initial[target].frame.z, optimized[target].frame.z, mm)
 print(f"Preferred {units.format(PREFERRED_PACKAGE_LENGTH, mm)}, maximum {units.format(MAX_PACKAGE_LENGTH, mm)}")
 
 # --8<-- [start:results]
@@ -152,12 +152,11 @@ for objective in solution.objectives:
 
 if __name__ == "__main__":
     import matplotlib.pyplot as plt
+    from diffractix.plotting import plot_layout
 
     figure, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True, sharey=True, layout="constrained")
     figure.suptitle("Fiber mode matching")
-    initial.plot(ax=axes[0])
-    optimized.plot(ax=axes[1])
-    axes[0].set_title("Before optimization", loc="left")
-    axes[1].set_title("After optimization", loc="left")
+    plot_layout(initial, ax=axes[0], title="Before optimization")
+    plot_layout(optimized, ax=axes[1], title="After optimization")
     axes[0].set_xlabel("")
     plt.show()

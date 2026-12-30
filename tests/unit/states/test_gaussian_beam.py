@@ -327,6 +327,31 @@ def test_numerical_Q_inv_preserves_traced_derivatives():
         np.testing.assert_allclose(jit(transform(width))(point), expected, rtol=1e-11)
 
 
+def test_factories_preserve_direct_backend_tracing_and_jit():
+    def radius_from_R(R):
+        return GaussianBeam.from_w_and_R(w=1e-3, R=R, wavelength=1e-6).numeric().R
+
+    def width_from_R(R):
+        return GaussianBeam.from_w_and_R(w=1e-3, R=R, wavelength=1e-6).numeric().w
+
+    def width_from_w(w):
+        return GaussianBeam.from_w_and_R(w=w, R=0.5, wavelength=1e-6).numeric().w
+
+    def rayleigh_from_q(zr):
+        return GaussianBeam.from_q(q=0.1 + 1j * zr, wavelength=1e-6).numeric().z_r
+
+    for fn, val, expected_val, expected_grad in (
+        (radius_from_R, 0.5, 0.5, 1.0),
+        (width_from_R, 0.5, 1e-3, 0.0),
+        (width_from_w, 1e-3, 1e-3, 1.0),
+        (rayleigh_from_q, 0.5, 0.5, 1.0),
+    ):
+        np.testing.assert_allclose(fn(val), expected_val, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(jit(fn)(val), expected_val, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(grad(fn)(val), expected_grad, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(jit(grad(fn))(val), expected_grad, rtol=1e-12, atol=1e-15)
+
+
 @pytest.mark.parametrize("index_offset, compatible", [(5e-7, True), (2e-6, False)])
 def test_overlap_medium_tolerance_is_one_part_per_million_and_symmetric(index_offset, compatible):
     first = GaussianBeam.from_waist(1e-3, 1e-6, n=1.0).numeric()

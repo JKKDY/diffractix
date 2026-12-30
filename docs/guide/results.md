@@ -12,20 +12,26 @@ for what the build checks. The example below uses a ray and a thin lens.
 
 ```python
 from diffractix import Plane, Ray, Space, System, ThinLens
-from diffractix.units import mm
+from diffractix.units import mm, mrad, nm, um
 
 gap = Space(d=50 * mm, label="Gap").variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm, label="Lens").variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
-system = System(gap, lens, Space(d=100 * mm), image, source=Ray(x=1 * mm, theta=0.0))
+system = System(
+    gap,
+    lens,
+    Space(d=100 * mm),
+    image,
+    source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm),
+)
 simulation = system.build()
 
 result = simulation.run()
-print(result.final.x)
+print(f"{result.final.x / um:.3f} um")
 ```
 
 ```text title="Output"
-0.0
+-0.050 um
 ```
 
 Without arguments, `run()` uses the starting values of the variables.
@@ -45,7 +51,7 @@ print(f"{simulation.run(values).final.x / mm:.4f} mm")
 ```
 
 ```text title="Output"
-0.1667 mm
+0.1666 mm
 ```
 
 Changing the copy does not change the Simulation or the declared objects. Running only
@@ -59,11 +65,14 @@ state leaving it (`after`), and the positions where it starts and ends:
 
 ```python
 stage = result[lens]
-print(stage.before.x, stage.after.theta, stage.z_start, stage.z_end)
+print(
+    f"{stage.before.x / mm:.2f} mm, {stage.after.theta / mrad:.2f} mrad, "
+    f"{stage.z_start / mm:.1f} mm, {stage.z_end / mm:.1f} mm"
+)
 ```
 
 ```text title="Output"
-0.001 -0.01 0.05 0.05
+1.00 mm, -10.00 mrad, 50.0 mm, 50.0 mm
 ```
 
 A stage of an element inside a composite is looked up by that element, for example
@@ -73,32 +82,36 @@ occurrence, counted from zero: `result[lens, 1]`.
 The whole trace is also available in order:
 
 - `result.source` and `result.final`: the first and last state;
-- `result.states`: the source, then the state after each stage;
-- `result.z`: the position of each of those states;
-- `result.stages`: every stage in propagation order, including generated spaces.
+- `result.states`: the source, then the state after each recorded stage;
+- `result.stages`: every recorded stage in propagation order, with `frame`, `frame_out`, `z_start`, `z_end`, and optional `diagnostics`.
 
-Each state has the quantities of its kind: `x` and `theta` for rays and bundles, and
-for a Gaussian beam its radius `w`, curvature radius `R`, waist radius `w0`, distance
-to the waist `z0`, Rayleigh range `z_r`, Gouy phase and more. The
+Each state has the quantities of its kind: `x`, `y`, `z`, `dx`, `dy`, `dz`, and `theta`
+for `Ray`; `X`, `d`, `centroid`, `spot_radius`, and `total_power` for `RayBundle`;
+for `GaussianBeam` its radius `w`, curvature radius `R`, waist radius `w0`, distance
+to the waist `z0`, Rayleigh range `z_r`, Gouy phase and more; and for `Field` its
+`irradiance`, `power`, `stokes`, and `beam_width`. The
 [states API page](../api/states.md) lists them all.
 
 `print(result)` shows the trace as a table.
 
 ## Plotting
 
-Install `diffractix[plot]` to use the plotting methods.
+Install `diffractix[plot]` to use the plotting utilities in `diffractix.plotting`.
 
-`result.plot()` draws the light along the system, with the elements marked, and
-returns the Matplotlib figure and axes:
+`plot_layout(result)` draws the optical bench layout and light trace along the system,
+and returns the Matplotlib figure and axes:
 
 ```python
-figure, axes = result.plot()
+from diffractix.plotting import plot_layout
+
+figure, axes = plot_layout(result)
 ```
 
 It does not show or save the figure; call `matplotlib.pyplot.show()` or
-`figure.savefig(...)` for that. Rays are drawn as lines and a Gaussian beam as its
-radius; the beam is drawn exactly inside spaces, while thick elements such as a `GRIN`
-medium show only their boundary states.
+`figure.savefig(...)` for that. Use `plot_spot(state)` for transverse focal spot
+diagrams, `plot_field(field)` for 2D wave-optics fields, and `plot_system(result)` for
+a two-panel layout plus final spot/field dashboard. See the
+[plotting API page](../api/plotting.md).
 
 ## Results as expressions
 

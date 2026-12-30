@@ -1,6 +1,6 @@
 [project]
 site_name = "Diffractix"
-site_description = "Differentiable paraxial optics and inverse design."
+site_description = "Differentiable multi-fidelity optics and inverse design."
 site_url = "https://jkkdy.github.io/diffractix/"
 repo_url = "https://github.com/JKKDY/diffractix"
 repo_name = "JKKDY/diffractix"
@@ -38,6 +38,7 @@ nav = [
   { "API reference" = [
     "api/index.md",
     "api/system.md",
+    "api/geometry.md",
     { "Elements" = [
       "api/elements.md",
       "api/custom-elements.md",
@@ -51,6 +52,11 @@ nav = [
       "api/ray.md",
       "api/ray-bundle.md",
       "api/gaussian-beam.md",
+      "api/plane-wave.md",
+      "api/moment-beam.md",
+      "api/modal-beam.md",
+      "api/beamlets.md",
+      "api/field.md",
     ] },
     { "Graph" = [
       "api/graph.md",

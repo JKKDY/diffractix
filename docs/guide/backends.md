@@ -41,22 +41,28 @@ variable in [the design vector `theta`](building.md#the-variable-vector-theta).
 ```python
 from diffractix import Plane, Ray, Space, System, ThinLens
 from diffractix.backend import grad
-from diffractix.units import mm
+from diffractix.units import mm, nm
 
 gap = Space(d=50 * mm).variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm).variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
-simulation = System(gap, lens, Space(d=100 * mm), image,
-                    source=Ray(x=1 * mm, theta=0.0)).build()
+simulation = System(
+    gap,
+    lens,
+    Space(d=100 * mm),
+    image,
+    source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm),
+).build()
 
 def height(theta):
     return simulation.run(theta)[image].after.x
 
-print(grad(height)(simulation.initial_values.values))
+g = grad(height)(simulation.initial_values.values)
+print(f"[{g[0]:.4f}, {g[1]:.4f}]")
 ```
 
 ```text title="Output"
-[0.   0.01]
+[0.0000, 0.0100]
 ```
 
 ## Writing numerical code

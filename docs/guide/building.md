@@ -35,12 +35,18 @@ name, starting value and bounds:
 
 ```python
 from diffractix import Plane, Ray, Space, System, ThinLens
-from diffractix.units import mm
+from diffractix.units import mm, nm
 
 gap = Space(d=50 * mm, label="Gap").variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm, label="Lens").variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
-system = System(gap, lens, Space(d=100 * mm), image, source=Ray(x=1 * mm, theta=0.0))
+system = System(
+    gap,
+    lens,
+    Space(d=100 * mm),
+    image,
+    source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm),
+)
 
 simulation = system.build()
 for entry in simulation.parameter_data:
@@ -86,6 +92,21 @@ if you want repeated solves to use the same constraint.
   fixed values in the design. Check the expression and its units. Correct a
   fixed value or, if the design allows it, mark a parameter in that expression
   variable before you build again.
+
+## Choosing the propagation model and recording
+
+By default `system.build()` compiles with the source's `native_family` (such as
+`families.ray` for `Ray` or `families.gaussian` for `GaussianBeam`) and records every
+element stage:
+
+- `model=families.field` (or any `Family` from `diffractix.families`) overrides the
+  source's default propagation family, as long as the source satisfies that family's
+  protocol;
+- `escalate=True` automatically hands off to the family's fallback model when an
+  element is not supported by the current family;
+- `record="all"` (default), `"probes"`, `"final"`, or an explicit list of elements
+  controls which stages are retained in `SimulationResult` (unrecorded stages can be
+  fused during compilation).
 
 ## Printing a simulation
 

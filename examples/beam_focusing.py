@@ -91,7 +91,7 @@ table("Design")
 row("Source to lens", input_gap.d.value, solution.value(input_gap.d), mm)
 row("Lens focal length", lens.f.value, solution.value(lens.f), mm)
 row("Working distance", working_distance.d.value, solution.value(working_distance.d), mm)
-row("System length", initial.z[-1], optimized.z[-1], mm)
+row("System length", initial[workpiece].frame.z, optimized[workpiece].frame.z, mm)
 print(f"Minimum working distance: {units.format(MIN_WORKING_DISTANCE, mm)}")
 
 # --8<-- [start:results]
@@ -100,9 +100,13 @@ table("Focus at the workpiece")
 row("Spot radius", before.w, after.w, um)
 row("Waist offset", before.z0, after.z0, mm)
 row("Waist radius", before.w0, after.w0, um)
-row("Confocal parameter", before.b, after.b, mm)
-row(f"Spot {units.format(DEFOCUS, mm)} before", before.w_at_z(-DEFOCUS), after.w_at_z(-DEFOCUS), um)
-row(f"Spot {units.format(DEFOCUS, mm)} after", before.w_at_z(DEFOCUS), after.w_at_z(DEFOCUS), um)
+row("Confocal parameter", 2 * before.z_r, 2 * after.z_r, mm)
+row(f"Spot {units.format(DEFOCUS, mm)} before",
+    before.w0 * (1.0 + ((-DEFOCUS - before.z0) / before.z_r) ** 2) ** 0.5,
+    after.w0 * (1.0 + ((-DEFOCUS - after.z0) / after.z_r) ** 2) ** 0.5, um)
+row(f"Spot {units.format(DEFOCUS, mm)} after",
+    before.w0 * (1.0 + ((DEFOCUS - before.z0) / before.z_r) ** 2) ** 0.5,
+    after.w0 * (1.0 + ((DEFOCUS - after.z0) / after.z_r) ** 2) ** 0.5, um)
 print(f"Target waist radius: {units.format(target_focus.w, um)}")
 # --8<-- [end:results]
 
@@ -120,12 +124,11 @@ for objective in solution.objectives:
 
 if __name__ == "__main__":
     import matplotlib.pyplot as plt
+    from diffractix.plotting import plot_layout
 
     figure, axes = plt.subplots(2, 1, figsize=(11, 7), sharex=True, sharey=True, layout="constrained")
     figure.suptitle("Beam focusing")
-    initial.plot(ax=axes[0])
-    optimized.plot(ax=axes[1])
-    axes[0].set_title("Before optimization", loc="left")
-    axes[1].set_title("After optimization", loc="left")
+    plot_layout(initial, ax=axes[0], title="Before optimization")
+    plot_layout(optimized, ax=axes[1], title="After optimization")
     axes[0].set_xlabel("")
     plt.show()

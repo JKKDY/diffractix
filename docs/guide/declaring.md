@@ -7,46 +7,60 @@ design, which [`build()`](building.md) later checks and compiles.
 
 ## Sources
 
-The source is the light at the start of the system, `z = 0`. Diffractix has three kinds
-of light state:
+The source is the light at the start of the system, `z = 0`. Diffractix provides
+light states spanning geometric, paraxial, modal, and wave-optics models:
 
 | State | Describes | Typical construction |
 | --- | --- | --- |
-| `Ray` | one ray: height `x` [m] and angle `theta` [rad] | `Ray(x=1 * mm, theta=0.0)` |
-| `RayBundle` | many rays traced together | `RayBundle.parallel(radius=2 * mm, count=11)` |
-| `GaussianBeam` | a fundamental Gaussian beam, by its complex beam parameter `q` | `GaussianBeam.from_waist(w0=0.5 * mm, wavelength=633 * nm)` |
+| `Ray` | one 3D ray: position `(x, y, z)` and unit direction `(dx, dy, dz)` | `Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm)` |
+| `RayBundle` | many 3D rays traced together | `RayBundle.parallel(radius=2 * mm, count=11, wavelength=633 * nm)` |
+| `GaussianBeam` | a 4×4 general astigmatic Gaussian beam | `GaussianBeam.from_waist(w0=0.5 * mm, wavelength=633 * nm)` |
+| `PlaneWave` | a monochromatic plane wave `(kx, ky)` | `PlaneWave(kx=0.0, ky=0.0, wavelength=633 * nm)` |
+| `MomentBeam` | an $M^2$ beam via 4×4 second-moment covariance `V` | `MomentBeam.from_m2(w0=0.5 * mm, M2=1.5, wavelength=1064 * nm)` |
+| `ModalBeam` | HG or LG transverse modal superposition | `ModalBeam(coeffs=[[1.0]], qx=..., qy=..., wavelength=633 * nm)` |
+| `Beamlets` | coherent Gaussian beamlet decomposition | `Beamlets.from_gaussian_lattice(...)` |
+| `Field` | a sampled 2D transverse wave field | `Field(beam, samples=128)` |
 
-A Gaussian beam can also be created from its radius and curvature
-(`GaussianBeam.from_w_and_R`), its divergence (`from_divergence`) or a fiber's mode
-(`from_fiber_tip`). A ray bundle can be parallel (`RayBundle.parallel`), converging
-(`RayBundle.converging`), or built from arrays of heights and angles.
+A Gaussian beam can also be created from its complex beam parameter
+(`GaussianBeam.from_q`), its radius and curvature (`GaussianBeam.from_w_and_R`), its
+divergence (`from_divergence`), or a fiber's mode (`from_fiber_tip`). A ray bundle can
+be parallel (`RayBundle.parallel`), a 2D rectangular grid (`RayBundle.grid`),
+converging (`RayBundle.converging`), or built from arrays `X` and `d`.
 
-A system has exactly one source, passed as `System(source=...)` or set later with
-`system.set_source(...)`.
+A linear system has one source, passed as `System(source=...)` or set later with
+`system.set_source(...)`. Multi-source and multi-branch graph topologies use
+`system.add_source(...)` and `system.connect(...)`.
 
 ## Elements
 
-An element changes the light by its ray-transfer (ABCD) matrix, and may have a length.
-All elements take keyword arguments and an optional `label`, which names them in
-printed summaries and error messages.
+An element transforms the light through one or more physical representations (paraxial
+ABCD matrices, phase gradients, Jones matrices, or 2D field masks), and may have a
+length or surface geometry. All elements take keyword arguments and an optional `label`,
+which names them in printed summaries and error messages.
 
 | Element | Effect |
 | --- | --- |
 | `Space(d=...)` | free propagation over a distance `d` |
 | `ThinLens(f=...)` | an ideal thin lens with focal length `f` |
+| `CylindricalLens(f=..., axis=...)` | a cylindrical lens focusing along one transverse axis |
 | `Mirror(R=...)` | a flat or curved mirror; the path is unfolded, so light keeps travelling in `+z` |
 | `Interface(n1=..., n2=..., R=...)` | refraction from index `n1` into `n2` at a flat or curved surface |
+| `BeamSplitter(R=..., phase=...)` | unitary 4-port beam splitter / combiner for graph topologies |
 | `GRIN(d=..., g=..., n=...)` | a gradient-index medium |
+| `Aperture(radius=...)` | a hard circular or rectangular aperture |
 | `GaussianAperture(a=...)` | a soft aperture with Gaussian transmission |
+| `Filter(transmission=...)` | a uniform amplitude/phase filter |
+| `Grating(period=..., order=...)` | a periodic diffraction grating |
+| `Polarizer(angle=...)`, `Retarder(retardance=..., angle=...)`, `Jones(matrix=...)` | polarization optics |
 | `Plane()` | a named position that leaves the light unchanged, useful to read the light there |
 | `ABCD(A=..., B=..., C=..., D=...)` | any element given by its matrix, also from an array with `ABCD.from_matrix` |
 
 ## Composites
 
 A **composite** is a group of elements used as one: `Slab` (a block of material),
-`ThickLens`, `Telescope` (two lenses, `f1 + f2` apart) and `FourF` (a 4f relay). Its
-parts are available as attributes, so you can read the light at each one, or constrain
-them:
+`ThickLens`, `Telescope` (two lenses, `f1 + f2` apart), `FourF` (a 4f relay), and
+`Coating` (a multilayer thin-film stack). Its parts are available as attributes, so you
+can read the light at each one, or constrain them:
 
 ```python
 from diffractix import Ray, System, Telescope
@@ -74,18 +88,19 @@ them. Each element starts where the previous one ends:
 
 ```python
 from diffractix import Plane, Space, ThinLens
+from diffractix.units import nm
 
 lens = ThinLens(f=100 * mm)
 image = Plane(label="Image")
 system = System(Space(d=50 * mm), lens, Space(d=100 * mm), image,
-                source=Ray(x=1 * mm, theta=0.0))
+                source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm))
 ```
 
-**By position.** Add an element at an absolute position `z`. The build fills each gap
-with a `Space`:
+**By position.** Add an element at an absolute position `z` (or 2D pose `x, z, angle`,
+relative distance `d`, or 3D `Frame`). The build fills each gap with a `Space`:
 
 ```python
-system = System(source=Ray(x=1 * mm, theta=0.0))
+system = System(source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=633 * nm))
 system.add(lens, z=50 * mm)
 system.add(image, z=150 * mm)
 ```

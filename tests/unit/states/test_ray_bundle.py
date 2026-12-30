@@ -180,7 +180,7 @@ def test_converging_factory_points_all_rays_toward_common_focus():
 
 def test_bundle_statistics_and_validity_weighting():
     X = xp.array([[1e-3, 0.0, 0.0], [2e-3, 0.0, 0.0], [4e-3, 0.0, 0.0], [99.0, 0.0, 0.0]])
-    d = xp.tile([0.0, 0.0, 1.0], (4, 1))
+    d = xp.tile(xp.array([0.0, 0.0, 1.0]), (4, 1))
     power = xp.array([1.0, 1.0, 1.0, 10.0])
     valid = xp.array([True, True, True, False])
     bundle = RayBundle(X=X, d=d, power=power, valid=valid).numeric({"ambient_n": 1.0})

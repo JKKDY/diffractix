@@ -102,6 +102,47 @@ def _eval_entry(entry: Any, bindings: dict[Any, Any]) -> Any:
     return entry
 
 
+def _stack_backend_array(value: Any, dims: int, dtype: Any) -> Any:
+    offset = 0.0j if dtype is complex else 0.0
+    if dims == 1:
+        return xp.stack([1.0 * v + offset for v in value])
+    return xp.stack([xp.stack([1.0 * v + offset for v in row]) for row in value])
+
+
+def _normalize_array_field(value: Any, shape: tuple[int, ...], name: str, dtype: Any) -> Any:
+    if hasattr(value, "shape") and not isinstance(value, np.ndarray):
+        if value.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {value.shape}.")
+        return value
+    try:
+        arr = np.asarray(value, dtype=object)
+    except (TypeError, ValueError, *tracing_errors()):
+        out = _stack_backend_array(value, len(shape), dtype)
+        if out.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}, got {out.shape}.")
+        return out
+    if arr.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {arr.shape}.")
+    if any(isinstance(v, Node) for v in arr.flat):
+        return arr
+    try:
+        return np.asarray(value, dtype=dtype)
+    except (TypeError, ValueError, *tracing_errors()):
+        return _stack_backend_array(value, len(shape), dtype)
+
+
+def _build_diag_q_inv(inv_qx: Any, inv_qy: Any) -> Any:
+    if _is_node(inv_qx) or _is_node(inv_qy):
+        return np.array([[inv_qx, 0.0], [0.0, inv_qy]], dtype=object)
+    try:
+        return np.array([[inv_qx, 0.0], [0.0, inv_qy]], dtype=complex)
+    except (TypeError, ValueError, *tracing_errors()):
+        return xp.stack([
+            xp.stack([1.0 * inv_qx + 0.0j, 0.0 + 0.0j]),
+            xp.stack([0.0 + 0.0j, 1.0 * inv_qy + 0.0j]),
+        ])
+
+
 def _to_host_float(val: Any) -> float:
     while hasattr(val, "_value") or hasattr(val, "primal"):
         val = val._value if hasattr(val, "_value") else val.primal
@@ -180,29 +221,14 @@ class GaussianBeam(Beam):
                 object.__setattr__(self, "centroid", xp.zeros(4))
             return
 
-        # Normalize Q_inv to a 2x2 array (object array if any entry is a Node).
-        q_arr = np.asarray(self.Q_inv, dtype=object)
-        if q_arr.shape != (2, 2):
-            raise ValueError(f"Q_inv must have shape (2, 2), got {q_arr.shape}.")
-        if not any(isinstance(v, Node) for v in q_arr.flat):
-            q_arr = np.asarray(self.Q_inv, dtype=complex)
-        object.__setattr__(self, "Q_inv", q_arr)
+        # Normalize Q_inv, centroid, and jones (preserving Node object arrays and traced arrays).
+        object.__setattr__(self, "Q_inv", _normalize_array_field(self.Q_inv, (2, 2), "Q_inv", complex))
 
         if self.centroid is not None:
-            c_arr = np.asarray(self.centroid, dtype=object)
-            if c_arr.shape != (4,):
-                raise ValueError(f"centroid must have shape (4,), got {c_arr.shape}.")
-            if not any(isinstance(v, Node) for v in c_arr.flat):
-                c_arr = np.asarray(self.centroid, dtype=float)
-            object.__setattr__(self, "centroid", c_arr)
+            object.__setattr__(self, "centroid", _normalize_array_field(self.centroid, (4,), "centroid", float))
 
         if self.jones is not None:
-            j_arr = np.asarray(self.jones, dtype=object)
-            if j_arr.shape != (2,):
-                raise ValueError(f"jones must have shape (2,), got {j_arr.shape}.")
-            if not any(isinstance(v, Node) for v in j_arr.flat):
-                j_arr = np.asarray(self.jones, dtype=complex)
-            object.__setattr__(self, "jones", j_arr)
+            object.__setattr__(self, "jones", _normalize_array_field(self.jones, (2,), "jones", complex))
 
     # -----------
     # Compilation & numeric conversion
@@ -268,29 +294,42 @@ class GaussianBeam(Beam):
         )
 
     def numeric(self, bindings: dict[Any, Any] | None = None) -> Self:
-        bindings = {} if bindings is None else bindings
         """Return a numerical copy of this beam with all expressions evaluated."""
         if getattr(type(self), "_is_numerical", False):
             return self
-        Q_inv = xp.array(
-            [
-                [complex(_eval_entry(self.Q_inv[0, 0], bindings)), complex(_eval_entry(self.Q_inv[0, 1], bindings))],
-                [complex(_eval_entry(self.Q_inv[1, 0], bindings)), complex(_eval_entry(self.Q_inv[1, 1], bindings))],
-            ],
-            dtype=complex,
-        )
+        bindings = {} if bindings is None else bindings
+        if isinstance(self.Q_inv, np.ndarray) and self.Q_inv.dtype == object:
+            q_vals = [[_eval_entry(self.Q_inv[i, j], bindings) for j in range(2)] for i in range(2)]
+            Q_inv = _stack_backend_array(q_vals, 2, complex)
+        elif hasattr(self.Q_inv, "shape") and not isinstance(self.Q_inv, np.ndarray):
+            Q_inv = self.Q_inv
+        else:
+            Q_inv = xp.asarray(self.Q_inv, dtype=complex)
+
         if self.centroid is None:
             centroid = xp.zeros(4)
+        elif isinstance(self.centroid, np.ndarray) and self.centroid.dtype == object:
+            centroid = _stack_backend_array([_eval_entry(self.centroid[i], bindings) for i in range(4)], 1, float)
+        elif hasattr(self.centroid, "shape") and not isinstance(self.centroid, np.ndarray):
+            centroid = self.centroid
         else:
-            centroid = xp.array([float(_eval_entry(self.centroid[i], bindings)) for i in range(4)])
+            centroid = xp.asarray(self.centroid, dtype=float)
+
         if self.jones is None:
             jones = None
+        elif isinstance(self.jones, np.ndarray) and self.jones.dtype == object:
+            jones = _stack_backend_array([_eval_entry(self.jones[i], bindings) for i in range(2)], 1, complex)
+        elif hasattr(self.jones, "shape") and not isinstance(self.jones, np.ndarray):
+            jones = self.jones
         else:
-            jones = xp.array(
-                [complex(_eval_entry(self.jones[0], bindings)), complex(_eval_entry(self.jones[1], bindings))],
-                dtype=complex,
-            )
-        log_a = complex(_eval_entry(self.log_a, bindings))
+            jones = xp.asarray(self.jones, dtype=complex)
+
+        log_a = _eval_entry(self.log_a, bindings)
+        if not hasattr(log_a, "shape") and not isinstance(log_a, complex):
+            try:
+                log_a = complex(log_a)
+            except (TypeError, ValueError, *tracing_errors()):
+                log_a = 1.0 * log_a + 0.0j
         n_val = self.n.evaluate(bindings=bindings)
         wl_val = self.wavelength.evaluate(bindings=bindings)
         amp_val = self.amplitude.evaluate(bindings=bindings)
@@ -563,9 +602,7 @@ class GaussianBeam(Beam):
         _require_q_concrete(qy)
         _require_positive_concrete(wavelength, "wavelength")
         _require_positive_concrete(n, "n")
-        Q_inv = np.array([[1.0 / qx, 0.0], [0.0, 1.0 / qy]], dtype=object)
-        if not (_is_node(qx) or _is_node(qy)):
-            Q_inv = Q_inv.astype(complex)
+        Q_inv = _build_diag_q_inv(1.0 / qx, 1.0 / qy)
         log_a = _initial_gouy_log_a(qx, qy)
         kwargs: dict[str, Any] = {
             "Q_inv": Q_inv,
@@ -657,9 +694,7 @@ class GaussianBeam(Beam):
 
         inv_qx = _inv_q(wx, Rx)
         inv_qy = _inv_q(wy, Ry)
-        Q_inv = np.array([[inv_qx, 0.0], [0.0, inv_qy]], dtype=object)
-        if not (_is_node(inv_qx) or _is_node(inv_qy)):
-            Q_inv = Q_inv.astype(complex)
+        Q_inv = _build_diag_q_inv(inv_qx, inv_qy)
         qx = 1.0 / inv_qx
         qy = 1.0 / inv_qy
         log_a = _initial_gouy_log_a(qx, qy)

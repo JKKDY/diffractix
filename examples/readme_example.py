@@ -5,10 +5,10 @@ Values are written with unit constants; diffractix computes in SI (metres).
 
 # --8<-- [start:setup]
 from diffractix import Plane, Ray, Solver, System, ThinLens
-from diffractix.units import mm
+from diffractix.units import mm, nm
 
 # An off-axis ray, parallel to the axis, and a lens whose focal length may vary.
-ray = Ray(x=10 * mm, theta=0.0)
+ray = Ray.from_angle(x=10 * mm, theta=0.0, wavelength=1064 * nm)
 lens = ThinLens(f=200 * mm).variable(f=(50 * mm, 500 * mm))
 image_plane = Plane(label="Image plane")
 

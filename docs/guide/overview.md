@@ -1,9 +1,10 @@
 # How Diffractix works
 
-Diffractix answers two questions about a paraxial optical system: where does the light
+Diffractix answers two questions about an optical system: where does the light
 go, and which design makes it go where you want? It answers the first by propagating a
-ray, a ray bundle or a Gaussian beam through the system with ABCD matrices. It answers
-the second with gradient-based optimization over the parameters you mark as variable.
+light state—such as a 3D `Ray` or `RayBundle`, a `GaussianBeam`, a `ModalBeam`, or a
+2D wave-optics `Field`—through the system. It answers the second with gradient-based
+optimization over the parameters you mark as variable.
 
 This page gives the whole picture. The pages that follow go into each part in detail.
 
@@ -84,17 +85,22 @@ Spot radius: 30 um
 
 ## The optical model
 
-Light is described by a **state** at one position on the optical axis: a `Ray` (a
-height and an angle), a `RayBundle` (many rays) or a `GaussianBeam` (its complex beam
-parameter `q`). An **element** transforms a state with its ABCD matrix: a `Space`
-propagates it, a `ThinLens` focuses it, an `Interface` refracts it into another medium.
-A **composite**, such as a `Telescope` or a `ThickLens`, is a group of elements used as
-one.
+Light is described by an **optical state** at one position in 3D space: a 3D `Ray`
+or `RayBundle` (geometric optics), a `GaussianBeam` (4×4 general astigmatic paraxial
+beam), a `PlaneWave`, a `MomentBeam`, a `ModalBeam`, `Beamlets`, or a sampled 2D
+wave-optics `Field`. Each state belongs to a **propagation family** (`diffractix.families`),
+such as `families.ray`, `families.gaussian`, or `families.field`. An **element**
+implements one or more representation protocols (`Paraxial4x4`, `PhaseGradient`,
+`FieldMask`, `JonesMask`, etc.): a `Space` propagates the state, a `ThinLens` focuses
+it, an `Interface` refracts it into another medium, and a `BeamSplitter` splits or
+combines branches. A **composite**, such as a `Telescope`, `ThickLens`, or `Coating`,
+is a group of elements used as one.
 
-A system is a single sequence of elements along one axis, starting at the source.
-Running it applies each element in turn and records the state before and after every
-element. All values are in SI units; `diffractix.units` provides constants such as
-`mm` to write them readably.
+A system can be a linear sequence of elements along one axis, or a multi-branch
+optical graph built with `Segment`, `add_source()`, and `connect()`. Running it applies
+each compiled stage in turn and records the state before and after every element. All
+values are in SI units; `diffractix.units` provides constants such as `mm` to write them
+readably.
 
 ## Parameters and the graph
 

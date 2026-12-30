@@ -5,5 +5,3 @@ Inspect the numerical result of [Simulation.run()](simulation.md#diffractix.Simu
 The [results guide](../guide/results.md) shows how to run a system, read its stages, and plot the trace.
 
 ::: diffractix.SimulationResult
-
-::: diffractix.SimulationResultView

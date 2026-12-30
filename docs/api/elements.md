@@ -22,17 +22,53 @@ Use these elements directly in a [System](system.md). To define your own, see [C
     options:
       heading_level: 3
 
+::: diffractix.CylindricalLens
+    options:
+      heading_level: 3
+
 ::: diffractix.Mirror
     options:
       heading_level: 3
 
-## Apertures and observation
+## Beam splitters
+
+::: diffractix.BeamSplitter
+    options:
+      heading_level: 3
+
+## Apertures, filters, and diffraction
+
+::: diffractix.Aperture
+    options:
+      heading_level: 3
 
 ::: diffractix.GaussianAperture
     options:
       heading_level: 3
 
+::: diffractix.Filter
+    options:
+      heading_level: 3
+
+::: diffractix.Grating
+    options:
+      heading_level: 3
+
 ::: diffractix.Plane
+    options:
+      heading_level: 3
+
+## Polarization
+
+::: diffractix.Polarizer
+    options:
+      heading_level: 3
+
+::: diffractix.Retarder
+    options:
+      heading_level: 3
+
+::: diffractix.Jones
     options:
       heading_level: 3
 

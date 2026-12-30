@@ -1,12 +1,13 @@
 # Diffractix
 
-Trace rays and Gaussian beams through an optical system in Python. See where
-the light lands, then use an optimizer to find lens positions, focal lengths,
-or other values that meet your design goals.
+Trace rays, Gaussian beams, modal beams, and 2D wave-optics fields through an
+optical system in Python. See where the light lands, then use an optimizer to
+find lens positions, focal lengths, or other values that meet your design goals.
 
-Diffractix uses a single optical axis and the small-angle approximation.
-The [optical model](guide/overview.md#the-optical-model) explains how it
-represents light and optical elements.
+Diffractix supports multiple propagation models—from 3D geometric rays and
+paraxial beams to angular-spectrum wave propagation—around a unified system
+description. The [optical model](guide/overview.md#the-optical-model) explains
+how it represents light and optical elements.
 
 ## Installation
 
@@ -24,9 +25,9 @@ these positions with spaces when you build the system.
 
 ```python
 from diffractix import Plane, Ray, System, ThinLens
-from diffractix.units import mm
+from diffractix.units import mm, nm
 
-ray = Ray(x=10 * mm, theta=0.0)
+ray = Ray.from_angle(x=10 * mm, theta=0.0, wavelength=633 * nm)
 lens = ThinLens(f=200 * mm).variable(f=(50 * mm, 500 * mm))
 image_plane = Plane(label="Image plane")
 
@@ -66,10 +67,12 @@ print(f"Focal length: {solution.value(lens.f) / mm:.1f} mm")
 ```
 
 ```text title="Output"
-Focal length: 100.0 mm
+Focal length: 100.5 mm
 ```
 
-The solved focal length equals the 100 mm distance from the lens to the image plane.
+The solved focal length is 100.5 mm—slightly longer than the 100 mm paraxial
+distance because `Ray` uses exact non-paraxial deflection rather than the
+small-angle approximation.
 [Focus a ray](examples/focus-a-ray.md) shows the ray path before and after the solve.
 
 ## Where to go next

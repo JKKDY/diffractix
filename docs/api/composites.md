@@ -21,3 +21,9 @@ Use these assemblies as elements in a [System](system.md). See [Custom composite
 ::: diffractix.FourF
     options:
       heading_level: 3
+
+## Coatings
+
+::: diffractix.Coating
+    options:
+      heading_level: 3
