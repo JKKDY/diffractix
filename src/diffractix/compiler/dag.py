@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import replace
+from typing import Any, Callable
 
 import numpy as np
 
@@ -24,6 +23,17 @@ from diffractix.compiler.flatten import (
 )
 from diffractix.compiler.fuse import fuse_spaces_and_identities
 from diffractix.compiler.ir import AtomicNode
+from diffractix.compiler.scc import (
+    SCC,
+    _NormEdge,
+    _ResolvedBS,
+    _ResolvedLinearSegment,
+    _eval_program_for_ctx,
+    _frame_has_variable_params,
+    compile_cyclic_scc,
+    condense_sccs,
+    resolve_cyclic_scc_poses,
+)
 from diffractix.composites.composite import CompositeElement
 from diffractix.elements.beam_splitter import BeamSplitter, Port
 from diffractix.elements.element import OpticalElement
@@ -41,37 +51,6 @@ from diffractix.states.state import OpticalState
 from diffractix.system.errors import SystemValidationError
 from diffractix.system.info import ElementData, ParameterData, Placement
 from diffractix.system.segment import Connection, Segment, SourceNode
-
-
-@dataclass(frozen=True)
-class _NormEdge:
-    src_id: int
-    src_port: str
-    dst_id: int
-    dst_port: str
-    d: Any
-    angle: Any
-    frame: Frame | None
-
-
-@dataclass
-class _ResolvedLinearSegment:
-    node_id: int
-    leaves: list[tuple[OpticalElement, Frame, Frame, Node, Node, int | None, ElementData]]
-    frame_out: Frame
-    n_out: Node
-
-
-@dataclass
-class _ResolvedBS:
-    node_id: int
-    element: BeamSplitter
-    frame: Frame
-    frame_t: Frame
-    frame_r: Frame
-    n_out: Node
-    probe_index: int | None
-    element_data: ElementData
 
 
 def _resolve_initial_family(source: OpticalState, model: Family | None) -> Family:
@@ -132,17 +111,24 @@ def _frame_from_pos_and_normal(pos: np.ndarray, normal: np.ndarray, ref_y: np.nd
     )
 
 
-def _frame_has_variable_params(frame: Frame, bindings: dict[Any, Any]) -> bool:
-    roots = tuple(
-        v for v in (frame.x, frame.y, frame.z, frame.yaw, frame.pitch, frame.roll)
-        if isinstance(v, Node)
-    )
-    if not roots:
-        return False
-    return any(
-        isinstance(node, Parameter) and node.is_variable
-        for node in walk_ast(roots, bindings)
-    )
+def _rotate_frame_yaw(frame: Frame, ang: Any, bindings: dict[Any, Any]) -> Frame:
+    p = _concrete(frame.pitch, bindings)
+    r = _concrete(frame.roll, bindings)
+    if p is not None and p == 0.0 and r is not None and r == 0.0:
+        return Frame(
+            x=frame.x,
+            y=frame.y,
+            z=frame.z,
+            yaw=frame.yaw + ang,
+            pitch=frame.pitch,
+            roll=frame.roll,
+        )
+    try:
+        return frame.rotated(yaw=ang)
+    except NotImplementedError as exc:
+        raise SystemValidationError([
+            f"Cannot compose variable 3D rotation around yaw={ang!r} on non-planar frame."
+        ]) from exc
 
 
 def _solve_ray_intersection(
@@ -269,14 +255,7 @@ def _resolve_placement_chain(
                             leaves.append((gap_sp, cur_frame, gap_end, cur_n, cur_n, None, ed))
                             cur_frame = gap_end
                     if placement.angle is not None:
-                        frame_in = Frame(
-                            x=cur_frame.x,
-                            y=cur_frame.y,
-                            z=cur_frame.z,
-                            yaw=cur_frame.yaw + placement.angle,
-                            pitch=cur_frame.pitch,
-                            roll=cur_frame.roll,
-                        )
+                        frame_in = _rotate_frame_yaw(cur_frame, placement.angle, bindings)
                     else:
                         frame_in = cur_frame
             else:
@@ -318,8 +297,7 @@ def _tag_coherence(state: OpticalState, coherence_id: Any) -> OpticalState:
         k_count = int(state.psi.shape[0])
         cids = (coherence_id,) if k_count == 1 else tuple((coherence_id, i) for i in range(k_count))
         return replace(state, coherence_id=coherence_id, coherence_ids=cids)
-    object.__setattr__(state, "coherence_id", coherence_id)
-    return state
+    return replace(state, coherence_id=coherence_id)
 
 
 def _compile_linear_chain(
@@ -420,34 +398,18 @@ def compile_graph_system(
         out_edges.setdefault(sid, []).append(edge)
         edges.append(edge)
 
-    # 2. Topological sort (Kahn's algorithm; also enforce paired BS ordering for Michelson)
-    in_degree: dict[int, int] = {nid: 0 for nid in nodes_by_id}
+    # 2. Tarjan SCC condensation (preserving paired BS ordering for Michelson)
     adj: dict[int, list[int]] = {nid: [] for nid in nodes_by_id}
     for edge in edges:
         adj[edge.src_id].append(edge.dst_id)
-        in_degree[edge.dst_id] += 1
     for nid, obj in nodes_by_id.items():
         if isinstance(obj, BeamSplitter) and obj._paired_with is not None:
             pid = id(obj._paired_with)
             if pid in nodes_by_id and nid not in adj[pid]:
                 adj[pid].append(nid)
-                in_degree[nid] += 1
 
-    queue = deque(nid for nid, deg in in_degree.items() if deg == 0)
-    topo: list[int] = []
-    while queue:
-        nid = queue.popleft()
-        topo.append(nid)
-        for nxt in adj[nid]:
-            in_degree[nxt] -= 1
-            if in_degree[nxt] == 0:
-                queue.append(nxt)
-
-    if len(topo) != len(nodes_by_id):
-        raise SystemValidationError([
-            "Optical graph contains a cycle. For retro-reflected layouts (e.g. Michelson), "
-            "use bs.reverse() for the return pass through the same physical BeamSplitter."
-        ])
+    condensed_sccs: list[SCC] = condense_sccs(list(nodes_by_id), adj)
+    node_order = [nid for scc in condensed_sccs for nid in scc.nodes]
 
     # 3. Collect bindings from all sources and validate all graph elements/composites
     bindings: dict[Any, Any] = {}
@@ -495,7 +457,7 @@ def compile_graph_system(
     if validation_errors:
         raise SystemValidationError(validation_errors)
 
-    # 4. Walk DAG in topological order to resolve exact 3D Frames & validate physical closure
+    # 4. Walk condensed SCCs in topological order to resolve exact 3D Frames & validate physical closure
     port_out_pose: dict[tuple[int, str], tuple[Frame, Node]] = {}
     resolved_linear: dict[int, _ResolvedLinearSegment] = {}
     resolved_bs: dict[int, _ResolvedBS] = {}
@@ -503,179 +465,170 @@ def compile_graph_system(
     element_data_all: list[ElementData] = []
     probe_frames_raw: list[tuple[Frame, Frame, ElementData]] = []
 
-    for nid in topo:
+    def _resolve_bs_node(nid: int, seed_port: str | None = None) -> None:
         obj = nodes_by_id[nid]
+        assert isinstance(obj, BeamSplitter)
+        inc = in_edges.get(nid, {})
+        ea = inc.get("in_a")
+        eb = inc.get("in_b")
+        if ea is None and eb is None:
+            raise SystemValidationError([f"BeamSplitter '{obj.label}' has no incoming connections."])
 
-        if isinstance(obj, SourceNode):
-            src_frame = obj.frame if obj.frame is not None else obj.state.frame
-            n_raw = _unwrap(obj.state.n)
-            n_start = system.ambient_n if n_raw is None else _as_node(n_raw)
-            if isinstance(n_start, Node) and getattr(n_start, "key", None) == "ambient_n":
-                n_start = system.ambient_n
-            port_out_pose[(nid, "out")] = (src_frame, n_start)
-            continue
+        bs_label = obj.label or "BeamSplitter"
+        paired_bs = resolved_bs.get(id(obj._paired_with)) if obj._paired_with is not None else None
 
-        if isinstance(obj, BeamSplitter):
-            inc = in_edges.get(nid, {})
-            ea = inc.get("in_a")
-            eb = inc.get("in_b")
-            if ea is None and eb is None:
-                raise SystemValidationError([f"BeamSplitter '{obj.label}' has no incoming connections."])
+        if seed_port == "in_a" or (seed_port is None and ea is not None and eb is None):
+            assert ea is not None
+            fa_in, na_in = port_out_pose[(ea.src_id, ea.src_port)]
+            fa_at = fa_in.translated(dz=ea.d) if ea.d is not None else fa_in
+            if paired_bs is not None:
+                bs_frame = paired_bs.frame
+            elif ea.frame is not None:
+                bs_frame = ea.frame
+            else:
+                ang = obj.angle if ea.angle is None else ea.angle
+                bs_frame = _rotate_frame_yaw(fa_at, ang, bindings)
+            frame_t = fa_at
+            frame_r = _reflect_axis_frame(fa_at, bs_frame, bindings)
+            n_out = na_in
 
-            bs_label = obj.label or "BeamSplitter"
-            paired_bs = resolved_bs.get(id(obj._paired_with)) if obj._paired_with is not None else None
+        elif seed_port == "in_b" or (seed_port is None and eb is not None and ea is None):
+            assert eb is not None
+            fb_in, nb_in = port_out_pose[(eb.src_id, eb.src_port)]
+            fb_at = fb_in.translated(dz=eb.d) if eb.d is not None else fb_in
+            if paired_bs is not None:
+                bs_frame = paired_bs.frame
+            elif eb.frame is not None:
+                bs_frame = eb.frame
+            else:
+                ang = obj.angle if eb.angle is None else eb.angle
+                bs_frame = _rotate_frame_yaw(fb_at, ang, bindings)
+            frame_r = fb_at
+            frame_t = _reflect_axis_frame(fb_at, bs_frame, bindings)
+            n_out = nb_in
 
-            if ea is not None and eb is None:
-                # Single-input splitter on in_a
-                fa_in, na_in = port_out_pose[(ea.src_id, ea.src_port)]
+        else:
+            # Two-input combiner: enforce physical 3D closure!
+            assert ea is not None and eb is not None
+            fa_in, na_in = port_out_pose[(ea.src_id, ea.src_port)]
+            fb_in, nb_in = port_out_pose[(eb.src_id, eb.src_port)]
+
+            if paired_bs is not None:
+                bs_frame = paired_bs.frame
                 fa_at = fa_in.translated(dz=ea.d) if ea.d is not None else fa_in
-                if paired_bs is not None:
-                    bs_frame = paired_bs.frame
-                elif ea.frame is not None:
-                    bs_frame = ea.frame
-                else:
-                    ang = obj.angle if ea.angle is None else ea.angle
-                    bs_frame = Frame(
-                        x=fa_at.x, y=fa_at.y, z=fa_at.z,
-                        yaw=fa_at.yaw + ang, pitch=fa_at.pitch, roll=fa_at.roll,
-                    )
-                frame_t = fa_at
-                frame_r = _reflect_axis_frame(fa_at, bs_frame, bindings)
-                n_out = na_in
-
-            elif eb is not None and ea is None:
-                # Single-input splitter on in_b
-                fb_in, nb_in = port_out_pose[(eb.src_id, eb.src_port)]
                 fb_at = fb_in.translated(dz=eb.d) if eb.d is not None else fb_in
-                if paired_bs is not None:
-                    bs_frame = paired_bs.frame
+                p_bs = np.asarray(bs_frame.numeric(bindings).position(), dtype=float)
+                pa = np.asarray(fa_at.numeric(bindings).position(), dtype=float)
+                pb = np.asarray(fb_at.numeric(bindings).position(), dtype=float)
+                if float(np.linalg.norm(pa - p_bs)) > 1e-3 or float(np.linalg.norm(pb - p_bs)) > 1e-3:
+                    raise SystemValidationError([
+                        f"Return BeamSplitter '{bs_label}': incoming arms do not meet at the physical "
+                        f"beam splitter position (offsets {np.linalg.norm(pa - p_bs)*1e3:.3f} mm, "
+                        f"{np.linalg.norm(pb - p_bs)*1e3:.3f} mm)."
+                    ])
+                frame_t = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fa_at.yaw, pitch=fa_at.pitch, roll=fa_at.roll,
+                )
+                frame_r = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fb_at.yaw, pitch=fb_at.pitch, roll=fb_at.roll,
+                )
+            elif ea.d is None and eb.d is None:
+                t_a, t_b, p_meet, d_a, d_b = _solve_ray_intersection(
+                    fa_in, fb_in, bindings, label=bs_label
+                )
+                if t_a > 1e-12:
+                    ea = replace(ea, d=t_a)
+                    inc["in_a"] = ea
+                if t_b > 1e-12:
+                    eb = replace(eb, d=t_b)
+                    inc["in_b"] = eb
+                diff = d_b - d_a
+                if float(np.linalg.norm(diff)) < 1e-10:
+                    bs_frame = _rotate_frame_yaw(
+                        Frame(
+                            x=float(p_meet[0]), y=float(p_meet[1]), z=float(p_meet[2]),
+                            yaw=fa_in.yaw, pitch=fa_in.pitch, roll=fa_in.roll,
+                        ),
+                        obj.angle,
+                        bindings,
+                    )
+                else:
+                    bs_frame = _frame_from_pos_and_normal(p_meet, diff)
+                frame_t = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fa_in.yaw, pitch=fa_in.pitch, roll=fa_in.roll,
+                )
+                frame_r = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fb_in.yaw, pitch=fb_in.pitch, roll=fb_in.roll,
+                )
+            else:
+                fa_at = fa_in.translated(dz=ea.d) if ea.d is not None else fa_in
+                fb_at = fb_in.translated(dz=eb.d) if eb.d is not None else fb_in
+                pa = np.asarray(fa_at.numeric(bindings).position(), dtype=float)
+                pb = np.asarray(fb_at.numeric(bindings).position(), dtype=float)
+                gap_ab = float(np.linalg.norm(pa - pb))
+                if gap_ab > 1e-3:
+                    raise SystemValidationError([
+                        f"Combiner '{bs_label}': incoming arm endpoints are separated by {gap_ab * 1e3:.3f} mm "
+                        "and do not meet at a single physical 3D beam splitter."
+                    ])
+                p_meet = 0.5 * (pa + pb)
+                d_a = np.asarray(fa_at.numeric(bindings).rotation_matrix(), dtype=float)[:, 2]
+                d_b = np.asarray(fb_at.numeric(bindings).rotation_matrix(), dtype=float)[:, 2]
+                diff = d_b - d_a
+                if ea.frame is not None:
+                    bs_frame = ea.frame
                 elif eb.frame is not None:
                     bs_frame = eb.frame
-                else:
-                    ang = obj.angle if eb.angle is None else eb.angle
-                    bs_frame = Frame(
-                        x=fb_at.x, y=fb_at.y, z=fb_at.z,
-                        yaw=fb_at.yaw + ang, pitch=fb_at.pitch, roll=fb_at.roll,
-                    )
-                frame_r = fb_at
-                frame_t = _reflect_axis_frame(fb_at, bs_frame, bindings)
-                n_out = nb_in
-
-            else:
-                # Two-input combiner: enforce physical 3D closure!
-                assert ea is not None and eb is not None
-                fa_in, na_in = port_out_pose[(ea.src_id, ea.src_port)]
-                fb_in, nb_in = port_out_pose[(eb.src_id, eb.src_port)]
-
-                if paired_bs is not None:
-                    bs_frame = paired_bs.frame
-                    fa_at = fa_in.translated(dz=ea.d) if ea.d is not None else fa_in
-                    fb_at = fb_in.translated(dz=eb.d) if eb.d is not None else fb_in
-                    p_bs = np.asarray(bs_frame.numeric(bindings).position(), dtype=float)
-                    pa = np.asarray(fa_at.numeric(bindings).position(), dtype=float)
-                    pb = np.asarray(fb_at.numeric(bindings).position(), dtype=float)
-                    if float(np.linalg.norm(pa - p_bs)) > 1e-3 or float(np.linalg.norm(pb - p_bs)) > 1e-3:
-                        raise SystemValidationError([
-                            f"Return BeamSplitter '{bs_label}': incoming arms do not meet at the physical "
-                            f"beam splitter position (offsets {np.linalg.norm(pa - p_bs)*1e3:.3f} mm, "
-                            f"{np.linalg.norm(pb - p_bs)*1e3:.3f} mm)."
-                        ])
-                    frame_t = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fa_at.yaw, pitch=fa_at.pitch, roll=fa_at.roll,
-                    )
-                    frame_r = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fb_at.yaw, pitch=fb_at.pitch, roll=fb_at.roll,
-                    )
-                elif ea.d is None and eb.d is None:
-                    t_a, t_b, p_meet, d_a, d_b = _solve_ray_intersection(
-                        fa_in, fb_in, bindings, label=bs_label
-                    )
-                    # Store auto-solved drift distances on the incoming edges by updating edge map
-                    if t_a > 1e-12:
-                        ea = replace(ea, d=t_a)
-                        inc["in_a"] = ea
-                    if t_b > 1e-12:
-                        eb = replace(eb, d=t_b)
-                        inc["in_b"] = eb
-                    diff = d_b - d_a
-                    if float(np.linalg.norm(diff)) < 1e-10:
-                        bs_frame = Frame(
+                elif float(np.linalg.norm(diff)) < 1e-10:
+                    bs_frame = _rotate_frame_yaw(
+                        Frame(
                             x=float(p_meet[0]), y=float(p_meet[1]), z=float(p_meet[2]),
-                            yaw=fa_in.yaw + obj.angle, pitch=fa_in.pitch, roll=fa_in.roll,
-                        )
-                    else:
-                        bs_frame = _frame_from_pos_and_normal(p_meet, diff)
-                    frame_t = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fa_in.yaw, pitch=fa_in.pitch, roll=fa_in.roll,
-                    )
-                    frame_r = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fb_in.yaw, pitch=fb_in.pitch, roll=fb_in.roll,
+                            yaw=fa_at.yaw, pitch=fa_at.pitch, roll=fa_at.roll,
+                        ),
+                        obj.angle,
+                        bindings,
                     )
                 else:
-                    fa_at = fa_in.translated(dz=ea.d) if ea.d is not None else fa_in
-                    fb_at = fb_in.translated(dz=eb.d) if eb.d is not None else fb_in
-                    pa = np.asarray(fa_at.numeric(bindings).position(), dtype=float)
-                    pb = np.asarray(fb_at.numeric(bindings).position(), dtype=float)
-                    gap_ab = float(np.linalg.norm(pa - pb))
-                    if gap_ab > 1e-3:
-                        raise SystemValidationError([
-                            f"Combiner '{bs_label}': incoming arm endpoints are separated by {gap_ab * 1e3:.3f} mm "
-                            "and do not meet at a single physical 3D beam splitter."
-                        ])
-                    p_meet = 0.5 * (pa + pb)
-                    d_a = np.asarray(fa_at.numeric(bindings).rotation_matrix(), dtype=float)[:, 2]
-                    d_b = np.asarray(fb_at.numeric(bindings).rotation_matrix(), dtype=float)[:, 2]
-                    diff = d_b - d_a
-                    if ea.frame is not None:
-                        bs_frame = ea.frame
-                    elif eb.frame is not None:
-                        bs_frame = eb.frame
-                    elif float(np.linalg.norm(diff)) < 1e-10:
-                        bs_frame = Frame(
-                            x=float(p_meet[0]), y=float(p_meet[1]), z=float(p_meet[2]),
-                            yaw=fa_at.yaw + obj.angle, pitch=fa_at.pitch, roll=fa_at.roll,
-                        )
-                    else:
-                        bs_frame = _frame_from_pos_and_normal(p_meet, diff)
-                    frame_t = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fa_at.yaw, pitch=fa_at.pitch, roll=fa_at.roll,
-                    )
-                    frame_r = Frame(
-                        x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
-                        yaw=fb_at.yaw, pitch=fb_at.pitch, roll=fb_at.roll,
-                    )
-                n_out = na_in
+                    bs_frame = _frame_from_pos_and_normal(p_meet, diff)
+                frame_t = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fa_at.yaw, pitch=fa_at.pitch, roll=fa_at.roll,
+                )
+                frame_r = Frame(
+                    x=bs_frame.x, y=bs_frame.y, z=bs_frame.z,
+                    yaw=fb_at.yaw, pitch=fb_at.pitch, roll=fb_at.roll,
+                )
+            n_out = na_in
 
-            rec = _should_record(record_mode, record_ids, obj, True, False)
-            p_idx: int | None = None
-            if rec:
-                p_idx = probe_counter[0]
-                probe_counter[0] += 1
-            ed = _make_element_data(obj, len(element_data_all), None, p_idx)
-            element_data_all.append(ed)
-            if p_idx is not None:
-                probe_frames_raw.append((bs_frame, frame_t, ed))
+        rec = _should_record(record_mode, record_ids, obj, True, False)
+        p_idx: int | None = None
+        if rec:
+            p_idx = probe_counter[0]
+            probe_counter[0] += 1
+        ed = _make_element_data(obj, len(element_data_all), None, p_idx)
+        element_data_all.append(ed)
+        if p_idx is not None:
+            probe_frames_raw.append((bs_frame, frame_t, ed))
 
-            resolved_bs[nid] = _ResolvedBS(
-                node_id=nid,
-                element=obj,
-                frame=bs_frame,
-                frame_t=frame_t,
-                frame_r=frame_r,
-                n_out=n_out,
-                probe_index=p_idx,
-                element_data=ed,
-            )
-            port_out_pose[(nid, "transmitted")] = (frame_t, n_out)
-            port_out_pose[(nid, "reflected")] = (frame_r, n_out)
-            continue
+        resolved_bs[nid] = _ResolvedBS(
+            node_id=nid,
+            element=obj,
+            frame=bs_frame,
+            frame_t=frame_t,
+            frame_r=frame_r,
+            n_out=n_out,
+            probe_index=p_idx,
+            element_data=ed,
+        )
+        port_out_pose[(nid, "transmitted")] = (frame_t, n_out)
+        port_out_pose[(nid, "reflected")] = (frame_r, n_out)
 
-        # Linear node: Segment or standalone OpticalElement / CompositeElement
+    def _resolve_linear_node(nid: int) -> None:
+        obj = nodes_by_id[nid]
         inc = in_edges.get(nid, {})
         if "in" not in inc:
             raise SystemValidationError([f"Graph node {obj!r} has no incoming connection."])
@@ -703,14 +656,7 @@ def compile_graph_system(
                         raise SystemValidationError([
                             f"Segment '{obj.label or 'Segment'}': connection angle= conflicts with explicit frame= on first element."
                         ])
-                    f_start = Frame(
-                        x=f_start.x,
-                        y=f_start.y,
-                        z=f_start.z,
-                        yaw=f_start.yaw + edge_in.angle,
-                        pitch=f_start.pitch,
-                        roll=f_start.roll,
-                    )
+                    f_start = _rotate_frame_yaw(f_start, edge_in.angle, bindings)
         else:
             placements = (
                 Placement(
@@ -740,6 +686,34 @@ def compile_graph_system(
         )
         port_out_pose[(nid, "out")] = (f_end, n_end)
 
+    for scc in condensed_sccs:
+        if scc.is_cyclic:
+            resolve_cyclic_scc_poses(
+                scc,
+                nodes_by_id,
+                in_edges,
+                bindings,
+                port_out_pose,
+                resolved_bs,
+                _resolve_bs_node,
+                _resolve_linear_node,
+            )
+            continue
+
+        nid = scc.nodes[0]
+        obj = nodes_by_id[nid]
+        if isinstance(obj, SourceNode):
+            src_frame = obj.frame if obj.frame is not None else obj.state.frame
+            n_raw = _unwrap(obj.state.n)
+            n_start = system.ambient_n if n_raw is None else _as_node(n_raw)
+            if isinstance(n_start, Node) and getattr(n_start, "key", None) == "ambient_n":
+                n_start = system.ambient_n
+            port_out_pose[(nid, "out")] = (src_frame, n_start)
+        elif isinstance(obj, BeamSplitter):
+            _resolve_bs_node(nid, None)
+        else:
+            _resolve_linear_node(nid)
+
     # 5. Compile all nodes and register all roots on one shared CompileContext
     ctx = CompileContext(bindings=bindings, ambient_n=system.ambient_n)
 
@@ -762,8 +736,126 @@ def compile_graph_system(
     compiled_linear: dict[int, list[CompiledStage]] = {}
     compiled_edge_drifts: dict[tuple[int, str], list[CompiledStage]] = {}
     compiled_bs: dict[int, tuple[BeamSplitter, dict[str, Any], Frame, Any, Frame, Any, int | None]] = {}
+    scc_runners: dict[
+        int,
+        Callable[[tuple[Any, ...], list[Any], list[Any], list[Any], dict[tuple[int, str], OpticalState | None]], OpticalState | None],
+    ] = {}
+    primary_source_id = id(system.sources[0])
 
-    for nid in topo:
+    def _execute_trivial_node(
+        nid: int,
+        values: tuple[Any, ...],
+        probe_before: list[Any],
+        probe_after: list[Any],
+        probe_diagnostics: list[Any],
+        port_states: dict[tuple[int, str], OpticalState | None],
+    ) -> tuple[OpticalState | None, OpticalState | None]:
+        obj = nodes_by_id[nid]
+
+        if isinstance(obj, SourceNode):
+            sim_in, cid = source_inputs[nid]
+            st = _tag_coherence(sim_in.construct(values), cid)
+            port_states[(nid, "out")] = st
+            return (st if nid == primary_source_id else None), st
+
+        if isinstance(obj, BeamSplitter):
+            bs_el, bs_slots, ft, ft_slots, fr, fr_slots, p_idx = compiled_bs[nid]
+            inc = in_edges[nid]
+
+            def _fetch_in(port_name: str) -> OpticalState | None:
+                if port_name not in inc:
+                    return None
+                edge = inc[port_name]
+                st = port_states.get((edge.src_id, edge.src_port))
+                if st is None:
+                    return None
+                cid = getattr(st, "coherence_id", 0)
+                for stage in compiled_edge_drifts.get((nid, port_name), ()):
+                    st, _ = stage.execute(st, values)
+                    st = _tag_coherence(st, cid) if not isinstance(st, Field) else st
+                return st
+
+            st_a = _fetch_in("in_a")
+            st_b = _fetch_in("in_b")
+            bs_num = bs_el.with_values(bs_slots, values)
+            t_a, r_ab, r_ba, t_b = bs_num.scattering_coefficients()
+            frame_t_num = ft.with_values(ft_slots, values)
+            frame_r_num = fr.with_values(fr_slots, values)
+
+            out_t = combine_states(st_a, st_b, t_a, r_ab, frame_out=frame_t_num, escalate=escalate)
+            out_r = combine_states(st_a, st_b, r_ba, t_b, frame_out=frame_r_num, escalate=escalate)
+
+            port_states[(nid, "transmitted")] = out_t
+            port_states[(nid, "reflected")] = out_r
+
+            if p_idx is not None:
+                probe_before[p_idx] = st_a if st_a is not None else st_b
+                probe_after[p_idx] = out_t if out_t is not None else out_r
+                probe_diagnostics[p_idx] = Diagnostics(method="beam_splitter", valid=True)
+            return None, (out_t if out_t is not None else out_r)
+
+        edge_in = in_edges[nid]["in"]
+        st = port_states[(edge_in.src_id, edge_in.src_port)]
+        assert st is not None
+        cid = getattr(st, "coherence_id", 0)
+        for stage in compiled_linear[nid]:
+            if stage.probe_index is not None and stage.record_before:
+                probe_before[stage.probe_index] = st
+            st, diag = stage.execute(st, values)
+            if not isinstance(st, Field):
+                st = _tag_coherence(st, cid)
+            if stage.probe_index is not None and stage.record_after:
+                probe_after[stage.probe_index] = st
+                probe_diagnostics[stage.probe_index] = diag
+        port_states[(nid, "out")] = st
+        return None, st
+
+    probe_port_states: dict[tuple[int, str], OpticalState | None] = {}
+    probed_up_to_scc = 0
+
+    for scc_idx, scc in enumerate(condensed_sccs):
+        if scc.is_cyclic:
+            probe_values = _eval_program_for_ctx(ctx, bindings)
+            dummy_before = [None] * probe_counter[0]
+            dummy_after = [None] * probe_counter[0]
+            dummy_diag = [None] * probe_counter[0]
+            while probed_up_to_scc < scc_idx:
+                prev_scc = condensed_sccs[probed_up_to_scc]
+                if prev_scc.is_cyclic:
+                    scc_runners[probed_up_to_scc](
+                        probe_values, dummy_before, dummy_after, dummy_diag, probe_port_states
+                    )
+                else:
+                    _execute_trivial_node(
+                        prev_scc.nodes[0], probe_values, dummy_before, dummy_after, dummy_diag, probe_port_states
+                    )
+                probed_up_to_scc += 1
+
+            clean_probes = {k: v for k, v in probe_port_states.items() if v is not None}
+            scc_runners[scc_idx] = compile_cyclic_scc(
+                scc,
+                nodes_by_id,
+                in_edges,
+                bindings,
+                port_out_pose,
+                resolved_linear,
+                resolved_bs,
+                ctx,
+                node_out_family,
+                node_out_coherence,
+                compiled_linear,
+                compiled_edge_drifts,
+                compiled_bs,
+                element_data_all,
+                _compile_linear_chain,
+                _make_element_data,
+                _tag_coherence,
+                clean_probes,
+                escalate=escalate,
+            )
+            continue
+
+        nid = scc.nodes[0]
         obj = nodes_by_id[nid]
         if isinstance(obj, SourceNode):
             continue
@@ -828,9 +920,6 @@ def compile_graph_system(
                     and field_family.accepts_type(out_fam.produces)
                     and out_edges.get(nid)
                 ):
-                    # When escalate=True, runtime combine_states may escalate mismatched
-                    # Gaussian/Modal parameters to Field; compile downstream with FieldFamily
-                    # so both Field and Gaussian/Modal outputs are accepted cleanly.
                     out_fam = field_family
             node_out_family[(nid, "transmitted")] = out_fam
             node_out_family[(nid, "reflected")] = out_fam
@@ -893,8 +982,8 @@ def compile_graph_system(
     if not constraint_program.parameter_indices.keys() <= optics_program.parameter_indices.keys():
         raise ValueError("Constraints reference variable Parameters outside the optical model.")
 
-    # 6. Build DAG executor closure
-    sink_ids = [nid for nid in topo if not out_edges.get(nid)]
+    # 6. Build SCC-condensed DAG executor closure
+    sink_ids = [nid for nid in node_order if not out_edges.get(nid)]
 
     def dag_runner(
         values: tuple[Any, ...],
@@ -906,71 +995,21 @@ def compile_graph_system(
         primary_src_state: OpticalState | None = None
         last_state: OpticalState | None = None
 
-        for nid in topo:
-            obj = nodes_by_id[nid]
-
-            if isinstance(obj, SourceNode):
-                sim_in, cid = source_inputs[nid]
-                st = _tag_coherence(sim_in.construct(values), cid)
-                port_states[(nid, "out")] = st
-                if nid == primary_source_id:
-                    primary_src_state = st
-                last_state = st
-                continue
-
-            if isinstance(obj, BeamSplitter):
-                bs_el, bs_slots, ft, ft_slots, fr, fr_slots, p_idx = compiled_bs[nid]
-                inc = in_edges[nid]
-
-                def _fetch_in(port_name: str) -> OpticalState | None:
-                    if port_name not in inc:
-                        return None
-                    edge = inc[port_name]
-                    st = port_states.get((edge.src_id, edge.src_port))
-                    if st is None:
-                        return None
-                    cid = getattr(st, "coherence_id", 0)
-                    for stage in compiled_edge_drifts.get((nid, port_name), ()):
-                        st, _ = stage.execute(st, values)
-                        st = _tag_coherence(st, cid) if not isinstance(st, Field) else st
-                    return st
-
-                st_a = _fetch_in("in_a")
-                st_b = _fetch_in("in_b")
-                bs_num = bs_el.with_values(bs_slots, values)
-                t_a, r_ab, r_ba, t_b = bs_num.scattering_coefficients()
-                frame_t_num = ft.with_values(ft_slots, values)
-                frame_r_num = fr.with_values(fr_slots, values)
-
-                out_t = combine_states(st_a, st_b, t_a, r_ab, frame_out=frame_t_num, escalate=escalate)
-                out_r = combine_states(st_a, st_b, r_ba, t_b, frame_out=frame_r_num, escalate=escalate)
-
-                port_states[(nid, "transmitted")] = out_t
-                port_states[(nid, "reflected")] = out_r
-
-                if p_idx is not None:
-                    probe_before[p_idx] = st_a if st_a is not None else st_b
-                    probe_after[p_idx] = out_t if out_t is not None else out_r
-                    probe_diagnostics[p_idx] = Diagnostics(method="beam_splitter", valid=True)
-                last_state = out_t if out_t is not None else out_r
-                continue
-
-            # Linear node
-            edge_in = in_edges[nid]["in"]
-            st = port_states[(edge_in.src_id, edge_in.src_port)]
-            assert st is not None
-            cid = getattr(st, "coherence_id", 0)
-            for stage in compiled_linear[nid]:
-                if stage.probe_index is not None and stage.record_before:
-                    probe_before[stage.probe_index] = st
-                st, diag = stage.execute(st, values)
-                if not isinstance(st, Field):
-                    st = _tag_coherence(st, cid)
-                if stage.probe_index is not None and stage.record_after:
-                    probe_after[stage.probe_index] = st
-                    probe_diagnostics[stage.probe_index] = diag
-            port_states[(nid, "out")] = st
-            last_state = st
+        for scc_idx, scc in enumerate(condensed_sccs):
+            if scc.is_cyclic:
+                res_last = scc_runners[scc_idx](
+                    values, probe_before, probe_after, probe_diagnostics, port_states
+                )
+                if res_last is not None:
+                    last_state = res_last
+            else:
+                src_st, node_last = _execute_trivial_node(
+                    scc.nodes[0], values, probe_before, probe_after, probe_diagnostics, port_states
+                )
+                if src_st is not None:
+                    primary_src_state = src_st
+                if node_last is not None:
+                    last_state = node_last
 
         final_state = last_state
         for sid in reversed(sink_ids):
