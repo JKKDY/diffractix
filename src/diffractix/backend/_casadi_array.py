@@ -457,10 +457,30 @@ def _gather(arr, flat_indices, out_shape):
     return MXArray(ca.vec(arr_mx.data[flat_indices.tolist()]), out_shape, arr_mx.dtype)
 
 
+# What a run with plain numbers is made of. Every operation asks for it, so it is known by its type alone.
+_PLAIN = frozenset((float, int, bool, complex, np.ndarray, np.float64, np.complex128, np.int64, np.bool_, str, type(None)))
+
+
 def _contains_mx(value):
+    if type(value) in _PLAIN:
+        return False
     if isinstance(value, _Array):
         return True
-    return isinstance(value, (tuple, list)) and any(_contains_mx(item) for item in value)
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            if type(item) not in _PLAIN and _contains_mx(item):
+                return True
+    return False
+
+
+_FLOATS = frozenset((float, complex, np.float64, np.complex128))
+
+
+def _stack_plain(values, axis):
+    """``np.stack``, by the shorter way that gives the same for a few numbers."""
+    if axis == 0 and isinstance(values, (tuple, list)) and values and all(type(value) in _FLOATS for value in values):
+        return np.array(values)
+    return np.stack(values, axis=axis)
 
 
 _contains_sx = _contains_mx
@@ -1294,11 +1314,14 @@ class NumPy:
 
         @wraps(standard)
         def call(*args, **kwargs):
-            if not any(_contains_mx(arg) for arg in (*args, *kwargs.values())):
+            if not _contains_mx(args) and not (kwargs and _contains_mx(tuple(kwargs.values()))):
                 return standard(*args, **kwargs)
             if not kwargs:
                 return _elementwise(standard.__name__, *args)
             raise TracingError(f"CasADi does not support the supplied arguments to xp.{name}.")
+
+        # Found here from now on, without a new wrapper for each call.
+        self.__dict__[name] = call
         return call
 
     def array(self, value, dtype=None, copy=None):
@@ -1384,7 +1407,7 @@ class NumPy:
 
     @staticmethod
     def stack(values, axis=0):
-        return _assemble(values, np.stack, axis) if _contains_mx(values) else np.stack(values, axis=axis)
+        return _assemble(values, np.stack, axis) if _contains_mx(values) else _stack_plain(values, axis)
 
     @staticmethod
     def concatenate(values, axis=0):

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence, Hashable
 from dataclasses import dataclass
+from functools import cached_property
 
 from typing import Any
 
 import numpy as np
 
-from .ops import Op
+from .ops import Op, get_op_functions
 
 
 
@@ -96,34 +97,49 @@ class Program:
             )
         
         sorted_symbols = sorted(self.runtime_symbols.items(), key=lambda item: item[1])
-        sorted_bindings = (bindings[key] for key, _ in sorted_symbols)
-        inputs = (*theta, *sorted_bindings)
+        steps, constants, outputs = self._plan
+        functions = get_op_functions()
+        values = [*theta, *(bindings[key] for key, _ in sorted_symbols), *constants]
+        values += [None] * self._register_count
+        for op, at, left, right in steps:
+            values[at] = functions[op](values[left]) if right is None else functions[op](values[left], values[right])
+        return tuple([values[at] for at in outputs])
 
-        registers = [None] * self._register_count
+    @cached_property
+    def _plan(self) -> tuple[tuple, tuple, tuple]:
+        """The instructions with places in one list instead of operands: the inputs, then the constants, then the registers."""
+        input_count = len(self.parameter_indices) + len(self.runtime_symbols)
+        constants: list[Any] = []
+        places: dict[int, int] = {}
 
-        def read(operand: Operand) -> Any:
-            if isinstance(operand, Input):
-                return inputs[operand.index]
-            if isinstance(operand, Register):
-                return registers[operand.index]
-            if isinstance(operand, Constant):
-                return operand.value
-            raise TypeError(f"Unknown operand: {type(operand).__name__}")
-
+        operands = []
         for instruction in self._instructions:
             if isinstance(instruction, UnaryInstruction):
-                result = instruction.op.func(read(instruction.src))
+                operands.append((instruction.src,))
             elif isinstance(instruction, BinaryInstruction):
-                result = instruction.op.func(
-                    read(instruction.left),
-                    read(instruction.right),
-                )
+                operands.append((instruction.left, instruction.right))
             else:
                 raise TypeError(f"Unknown instruction: {type(instruction).__name__}")
+        for operand in (*(one for group in operands for one in group), *self._outputs):
+            if isinstance(operand, Constant) and id(operand) not in places:
+                places[id(operand)] = input_count + len(constants)
+                constants.append(operand.value)
+        first_register = input_count + len(constants)
 
-            registers[instruction.dst] = result
+        def place(operand: Operand) -> int:
+            if isinstance(operand, Input):
+                return operand.index
+            if isinstance(operand, Register):
+                return first_register + operand.index
+            if isinstance(operand, Constant):
+                return places[id(operand)]
+            raise TypeError(f"Unknown operand: {type(operand).__name__}")
 
-        return tuple(read(operand) for operand in self._outputs)
+        steps = tuple(
+            (instruction.op, first_register + instruction.dst, place(group[0]), place(group[1]) if len(group) > 1 else None)
+            for instruction, group in zip(self._instructions, operands, strict=True)
+        )
+        return steps, tuple(constants), tuple(place(operand) for operand in self._outputs)
 
 
     def __str__(self) -> str:

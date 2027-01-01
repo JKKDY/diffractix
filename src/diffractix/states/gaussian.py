@@ -14,7 +14,7 @@ from diffractix.compiler.ir import AtomicNode, EnterNode, IRNode, IRSegment
 from diffractix.elements.element import OpticalElement
 from diffractix.elements.protocols import FieldMask, JonesMask, Paraxial4x4, is_identity_element
 from diffractix.geometry import Frame, Symmetry
-from diffractix.geometry.frame import _extract_euler_xp, _make_numeric_frame
+from diffractix.geometry.frame import _extract_euler_xp, _make_numeric_frame, _make_turned_frame
 from diffractix.graph import Node
 from diffractix.kernels.abcd import (
     abcd_curved_mirror,
@@ -884,24 +884,23 @@ def _beam_frame(origin: Any, axes: tuple[Any, Any, Any], nominal: Frame) -> Fram
     a frame with the orientation of ``nominal`` reads like it.
     """
     R = xp.stack(axes, axis=1)
-    given = (nominal.yaw, nominal.pitch, nominal.roll)
-    yaw, pitch, roll = _extract_euler_xp(R)
 
-    def near(found: tuple[Any, Any, Any]) -> Any:
-        # Whole turns are dropped through arctan2, which keeps the derivative of ``found``.
-        return xp.stack([g + xp.arctan2(xp.sin(f - g), xp.cos(f - g)) for f, g in zip(found, given)])
+    def angles() -> tuple[Any, Any, Any]:
+        given = (nominal.yaw, nominal.pitch, nominal.roll)
+        yaw, pitch, roll = _extract_euler_xp(R)
 
-    one = near((yaw, pitch, roll))
-    other = near((np.pi - yaw, pitch + np.pi, roll + np.pi))  # the same orientation
-    nominal_angles = xp.stack([1.0 * g for g in given])
-    closer = xp.sum(xp.abs(one - nominal_angles)) <= xp.sum(xp.abs(other - nominal_angles))
-    angles = xp.where(closer, one, other)
-    frame = _make_numeric_frame(
-        x=origin[0], y=origin[1], z=origin[2],
-        yaw=angles[0], pitch=angles[1], roll=angles[2], label=nominal.label,
-    )
-    object.__setattr__(frame, "rotation_matrix", lambda: R)
-    return frame
+        def near(found: tuple[Any, Any, Any]) -> Any:
+            # Whole turns are dropped through arctan2, which keeps the derivative of ``found``.
+            return xp.stack([g + xp.arctan2(xp.sin(f - g), xp.cos(f - g)) for f, g in zip(found, given)])
+
+        one = near((yaw, pitch, roll))
+        other = near((np.pi - yaw, pitch + np.pi, roll + np.pi))  # the same orientation
+        nominal_angles = xp.stack([1.0 * g for g in given])
+        closer = xp.sum(xp.abs(one - nominal_angles)) <= xp.sum(xp.abs(other - nominal_angles))
+        nearest = xp.where(closer, one, other)
+        return nearest[0], nearest[1], nearest[2]
+
+    return _make_turned_frame(origin[0], origin[1], origin[2], R, angles, label=nominal.label)
 
 
 def _arrive(

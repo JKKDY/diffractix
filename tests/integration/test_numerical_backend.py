@@ -166,3 +166,13 @@ def test_complex_optical_derivatives_against_central_differences():
         assert np.all(np.isfinite(actual))
         assert np.all(np.isfinite(expected))
         np.testing.assert_allclose(actual, expected, rtol=2e-7, atol=1e-8)
+
+
+def test_stack_of_plain_numbers_is_that_of_numpy():
+    from diffractix.backend import xp
+
+    for values in ([1.0, 2.0], (1.0, 2j), [np.float64(1.0), np.complex128(2.0)], [np.array([1.0, 2.0]), np.array([3, 4])], [1, 2.0]):
+        for axis in (0, -1):
+            got, want = np.asarray(xp.stack(values, axis=axis)), np.stack(values, axis=axis)
+            assert got.dtype == want.dtype
+            np.testing.assert_array_equal(got, want)

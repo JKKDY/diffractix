@@ -116,6 +116,37 @@ def _make_numeric_frame(
     return inst
 
 
+class _OnDemand:
+    """An angle of a `_TurnedFrame`. Once it is set or computed, the instance has it."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, frame, owner=None):
+        if frame is None:
+            return self
+        angles = frame.__dict__.pop("_angles")()
+        for name, angle in zip(("yaw", "pitch", "roll"), angles, strict=True):
+            frame.__dict__.setdefault(name, angle)
+        return frame.__dict__[self.name]
+
+
+@cache
+def _turned_frame_type():
+    """Numeric frames that know their rotation matrix, and compute their angles when these are read."""
+    angles = {name: _OnDemand() for name in ("yaw", "pitch", "roll")}
+    return type("NumericalFrame", (_numerical_type(Frame),), {"__module__": Frame.__module__, "_is_numerical": True, **angles})
+
+
+def _make_turned_frame(x, y, z, R, angles, *, label=None) -> Frame:
+    """Numeric frame with the rotation matrix ``R``. ``angles()`` gives its yaw, pitch and roll."""
+    inst = object.__new__(_turned_frame_type())
+    inst.__dict__.update(
+        _constraints=(), label=label, x=x, y=y, z=z, _upright=False, _angles=angles, rotation_matrix=lambda: R
+    )
+    return inst
+
+
 @dataclass(frozen=True)
 class RelativePose:
     """Pose of a target frame expressed in a reference frame."""

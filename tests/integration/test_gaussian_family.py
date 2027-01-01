@@ -795,3 +795,15 @@ def test_curved_surface_hit_from_behind(element, unfolded):
     np.testing.assert_allclose(
         beam_direction[:2] / beam_direction[2], ray_direction[:2] / ray_direction[2], rtol=1e-3, atol=1e-12
     )
+
+
+def test_angles_of_a_beam_frame_are_those_of_its_rotation_matrix():
+    source = dx.GaussianBeam.from_waist(w0=1e-3, wavelength=1e-6, n=1.0)
+    system = dx.System(source=source)
+    system.add(dx.Mirror(), frame=dx.Frame(z=0.1, yaw=0.7, pitch=0.2))
+    end = dx.Plane()
+    system.add(end, d=0.1)
+    frame = system.build().run()[end].before.frame
+
+    again = dx.Frame(yaw=float(frame.yaw), pitch=float(frame.pitch), roll=float(frame.roll)).numeric()
+    np.testing.assert_allclose(np.asarray(again.rotation_matrix()), np.asarray(frame.rotation_matrix()), atol=1e-12)
