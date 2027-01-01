@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 
 from diffractix import (
+    ABCD,
     Aperture,
+    BeamSplitter,
     CylindricalLens,
     Filter,
     GaussianAperture,
@@ -21,6 +23,7 @@ from diffractix import (
     ThinLens,
 )
 from diffractix.backend import grad, xp
+from diffractix.geometry import Frame
 from diffractix.kernels.beamlets import (
     _transverse_frame,
     beamlets_free_space,
@@ -134,6 +137,80 @@ def test_moment_beam_ad_gradient_and_solver():
     sol = solver.solve(optimizer="scipy")
     assert sol.success
     assert np.isclose(float(sol.run()[det].after.wx), target_wx, rtol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Element poses: a MomentBeam moves through them as a Gaussian beam does
+# ---------------------------------------------------------------------------
+
+
+def _beam_pair():
+    """An elliptic, decentred and tilted Gaussian beam and the same light as second moments."""
+    widths = (0.4 * mm, 0.9 * mm)
+    centroid = [0.3 * mm, -0.2 * mm, 1e-3, -2e-3]
+    wavelength = 1.064 * um
+    return (
+        GaussianBeam.from_waist(w0=widths, wavelength=wavelength, centroid=centroid),
+        MomentBeam.from_m2(*widths, wavelength=wavelength, centroid=centroid, power=2.0),
+    )
+
+
+def _size_covariance(beam):
+    """<x_i x_j> of a Gaussian beam: a quarter of the inverse of its intensity matrix."""
+    return 0.25 * np.linalg.inv(-(np.pi * beam.n / beam.wavelength) * np.imag(np.asarray(beam.Q_inv)))
+
+
+@pytest.mark.parametrize("elements", [
+    [(ThinLens(f=50 * mm), Frame(x=1 * mm, z=100 * mm))],
+    [(CylindricalLens(fx=80 * mm), Frame(z=100 * mm, roll=30 * deg))],
+    [(Plane(), Frame(x=1 * mm, z=100 * mm, roll=30 * deg))],
+    [(Mirror(), Frame(z=100 * mm))],
+    [(Mirror(R=200 * mm, reflectivity=0.5), Frame(x=1 * mm, z=100 * mm, yaw=20 * deg, pitch=-15 * deg))],
+    [(Mirror(R=400 * mm), Frame(z=100 * mm, yaw=180 * deg))],
+    [(Interface(n1=1.0, n2=1.5, R=200 * mm), Frame(x=1 * mm, z=100 * mm, yaw=30 * deg))],
+    [
+        (Interface(n1=1.0, n2=1.5), Frame(z=50 * mm, yaw=45 * deg)),
+        (Interface(n1=1.5, n2=1.0), Frame(z=60 * mm, yaw=45 * deg)),
+    ],
+    [(ABCD(A=1.0, B=0.02, C=-3.0, D=0.94, d=20 * mm), Frame(x=1 * mm, z=100 * mm, roll=40 * deg))],
+], ids=["lens", "cylinder", "rolled", "mirror", "curved-mirror", "back", "tilted-face", "window", "matrix"])
+def test_moment_beam_follows_element_poses_like_a_gaussian_beam(elements):
+    results = []
+    for source in _beam_pair():
+        system = System(source=source)
+        for element, frame in elements:
+            system.add(element, frame=frame)
+        system.add(Plane(), d=80 * mm)
+        results.append(system.build(record="all").run())
+    gaussian, moment = (result.final for result in results)
+
+    np.testing.assert_allclose(moment.centroid, np.real(gaussian.centroid), rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(moment.V)[:2, :2], _size_covariance(gaussian), rtol=1e-9, atol=1e-16)
+    np.testing.assert_allclose(moment.frame.position(), gaussian.frame.position(), atol=1e-12)
+    np.testing.assert_allclose(moment.frame.rotation_matrix(), gaussian.frame.rotation_matrix(), atol=1e-12)
+    mirrors = [element for element, _ in elements if element.interface_branch == "r"]
+    reflectivity = np.prod([float(element.reflectivity.evaluate()) for element in mirrors])
+    np.testing.assert_allclose(moment.power, 2.0 * reflectivity, rtol=1e-12)
+
+
+def test_splitter_reflects_a_moment_beam_like_a_mirror():
+    outputs = []
+    for element in (BeamSplitter(R=0.5), Mirror(reflectivity=0.5)):
+        system = System()
+        laser = system.add_source(_beam_pair()[1])
+        detector = Plane()
+        if isinstance(element, BeamSplitter):
+            system.connect(laser, element.in_a, d=40 * mm)
+            system.connect(element.reflected, detector, d=60 * mm)
+        else:
+            system.connect(laser, element, d=40 * mm, angle=45 * deg)
+            system.connect(element, detector, d=60 * mm)
+        outputs.append(system.build(record="all").run()[detector].after)
+    split, mirrored = outputs
+
+    np.testing.assert_allclose(split.centroid, mirrored.centroid, atol=1e-12)
+    np.testing.assert_allclose(split.V, mirrored.V, rtol=1e-12, atol=1e-18)
+    np.testing.assert_allclose(split.power, mirrored.power, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

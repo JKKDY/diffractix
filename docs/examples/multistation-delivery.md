@@ -29,6 +29,8 @@ Place the modulators, scanner, and workpiece at absolute positions. Use
 variable parameters for the six lens positions, then let Diffractix fill the
 gaps during build. The solver can also vary the negative focal lengths, the
 radii and thicknesses of the thick lenses, and the crystal thicknesses.
+Each lens position is bounded to the bay between its neighbouring stations. The
+bounds keep the solve well conditioned, so it takes far fewer iterations.
 
 ```py
 --8<-- "examples/multistation_delivery.py:layout"
@@ -47,7 +49,8 @@ waist position at the workpiece.
 
 Use hard constraints for aperture clearance,
 divergence, and minimum distances. For example, the working distance is the
-workpiece's `z_start` minus the final lens's rear surface `z_end`.
+workpiece's `z_start` minus the final lens's rear surface `z_end`. Divergence is
+limited after each lens surface, the only places that can raise it.
 
 ```py
 --8<-- "examples/multistation_delivery.py:limits"

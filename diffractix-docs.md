@@ -30,7 +30,7 @@ these positions with spaces when you build the system.
 from diffractix import Plane, Ray, System, ThinLens
 from diffractix.units import mm
 
-ray = Ray(x=10 * mm, theta=0.0)
+ray = Ray.from_angle(x=10 * mm, theta=0.0, wavelength=1064e-9)
 lens = ThinLens(f=200 * mm).variable(f=(50 * mm, 500 * mm))
 image_plane = Plane(label="Image plane")
 
@@ -72,10 +72,11 @@ print(f"Focal length: {solution.value(lens.f) / mm:.1f} mm")
 
 Output
 ```text
-Focal length: 100.0 mm
+Focal length: 100.5 mm
 ```
 
-The solved focal length equals the 100 mm distance from the lens to the image plane.
+The solved focal length is close to the 100 mm distance from the lens to the image plane
+(a ray is not limited to small angles, so it is not exactly that).
 [Focus a ray](https://jkkdy.github.io/diffractix/examples/focus-a-ray/) shows the ray path before and after the solve.
 
 ### Where to go next {#where-to-go-next}
@@ -266,7 +267,7 @@ of light state:
 
 | State | Describes | Typical construction |
 | --- | --- | --- |
-| `Ray` | one ray: height `x` [m] and angle `theta` [rad] | `Ray(x=1 * mm, theta=0.0)` |
+| `Ray` | one ray: height `x` [m] and angle `theta` [rad] | `Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9)` |
 | `RayBundle` | many rays traced together | `RayBundle.parallel(radius=2 * mm, count=11)` |
 | `GaussianBeam` | a fundamental Gaussian beam, by its complex beam parameter `q` | `GaussianBeam.from_waist(w0=0.5 * mm, wavelength=633 * nm)` |
 
@@ -333,14 +334,14 @@ from diffractix import Plane, Space, ThinLens
 lens = ThinLens(f=100 * mm)
 image = Plane(label="Image")
 system = System(Space(d=50 * mm), lens, Space(d=100 * mm), image,
-                source=Ray(x=1 * mm, theta=0.0))
+                source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9))
 ```
 
 **By position.** Add an element at an absolute position `z`. The build fills each gap
 with a `Space`:
 
 ```python
-system = System(source=Ray(x=1 * mm, theta=0.0))
+system = System(source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9))
 system.add(lens, z=50 * mm)
 system.add(image, z=150 * mm)
 ```
@@ -433,7 +434,7 @@ from diffractix import ComplexParameter, GaussianBeam
 
 q = ComplexParameter(0.02 + 0.04j, name="source_q")
 q.variable(bounds=((-0.1, 0.1), (0.01, 0.2)))
-beam = GaussianBeam(q=q, wavelength=1e-6, n=1)
+beam = GaussianBeam.from_q(q, wavelength=1e-6, n=1)
 simulation = System(Space(d=0.03), source=beam).build()
 guess = simulation.initial_values
 guess[q] = 0.01 + 0.03j
@@ -447,11 +448,10 @@ Output
 [0.01, 0.03]
 ```
 
-You can also give a complex number directly to a parameter field and call
-`beam.q.variable(bounds=...)`. Assigning `q.real = 0.01` or
-`beam.q.imag = 0.06` updates the existing component's value and keeps its bounds
-and variable status. The declared `beam.q` is a graph handle.
-`beam.numeric().q` and `simulation.run().initial.q` are numerical values.
+Pass a `ComplexParameter` to `GaussianBeam.from_q(q, ...)` when you want `q` to vary.
+Assigning `q.real = 0.01` or `q.imag = 0.06` updates the existing component's value
+and keeps its bounds and variable status. On the beam itself, `beam.q` is a derived
+property; `beam.numeric().q` and `simulation.run().initial.q` are numerical values.
 Use `GaussianBeam.numerical_type()` when constructing a numerical state from
 backend tracers inside a differentiated function.
 
@@ -469,7 +469,7 @@ expected. It is one design variable, wherever it appears:
 ```python
 gap = Parameter(20 * mm, name="gap").variable(bounds=(5 * mm, 50 * mm))
 system = System(Space(d=gap), ThinLens(f=100 * mm), Space(d=gap),
-                source=Ray(x=1 * mm, theta=0.0))
+                source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9))
 print(len(system.build().parameter_data))
 ```
 
@@ -584,7 +584,7 @@ from diffractix.units import mm
 gap = Space(d=50 * mm, label="Gap").variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm, label="Lens").variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
-system = System(gap, lens, Space(d=100 * mm), image, source=Ray(x=1 * mm, theta=0.0))
+system = System(gap, lens, Space(d=100 * mm), image, source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9))
 
 simulation = system.build()
 for entry in simulation.parameter_data:
@@ -658,16 +658,16 @@ from diffractix.units import mm
 gap = Space(d=50 * mm, label="Gap").variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm, label="Lens").variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
-system = System(gap, lens, Space(d=100 * mm), image, source=Ray(x=1 * mm, theta=0.0))
+system = System(gap, lens, Space(d=100 * mm), image, source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9))
 simulation = system.build()
 
 result = simulation.run()
-print(result.final.x)
+print(f"{result.final.x / mm:.4f} mm")
 ```
 
 Output
 ```text
-0.0
+-0.0001 mm
 ```
 
 Without arguments, `run()` uses the starting values of the variables.
@@ -688,7 +688,7 @@ print(f"{simulation.run(values).final.x / mm:.4f} mm")
 
 Output
 ```text
-0.1667 mm
+0.1666 mm
 ```
 
 Changing the copy does not change the Simulation or the declared objects. Running only
@@ -702,12 +702,12 @@ state leaving it (`after`), and the positions where it starts and ends:
 
 ```python
 stage = result[lens]
-print(stage.before.x, stage.after.theta, stage.z_start, stage.z_end)
+print(f"{stage.before.x} {stage.after.theta:.5f} {stage.z_start} {stage.z_end}")
 ```
 
 Output
 ```text
-0.001 -0.01 0.05 0.05
+0.001 -0.01000 0.05 0.05
 ```
 
 A stage of an element inside a composite is looked up by that element, for example
@@ -730,13 +730,15 @@ to the waist `z0`, Rayleigh range `z_r`, Gouy phase and more. The
 
 ### Plotting {#plotting}
 
-Install `diffractix[plot]` to use the plotting methods.
+Install `diffractix[plot]` to use the plotting functions.
 
-`result.plot()` draws the light along the system, with the elements marked, and
+`plot_layout(result)` draws the light along the system, with the elements marked, and
 returns the Matplotlib figure and axes:
 
 ```python
-figure, axes = result.plot()
+from diffractix.plotting import plot_layout
+
+figure, axes = plot_layout(result)
 ```
 
 It does not show or save the figure; call `matplotlib.pyplot.show()` or
@@ -1023,7 +1025,7 @@ gap = Space(d=50 * mm).variable(d=(10 * mm, 100 * mm))
 lens = ThinLens(f=100 * mm).variable(f=(50 * mm, 200 * mm))
 image = Plane(label="Image")
 simulation = System(gap, lens, Space(d=100 * mm), image,
-                    source=Ray(x=1 * mm, theta=0.0)).build()
+                    source=Ray.from_angle(x=1 * mm, theta=0.0, wavelength=1064e-9)).build()
 
 def height(theta):
     return simulation.run(theta)[image].after.x
@@ -1033,7 +1035,7 @@ print(grad(height)(simulation.initial_values.values))
 
 Output
 ```text
-[0.   0.01]
+[0.        0.0100015]
 ```
 
 ### Writing numerical code {#writing-numerical-code}
@@ -1133,7 +1135,7 @@ from diffractix import Plane, Ray, Solver, System, ThinLens
 from diffractix.units import mm
 
 # An off-axis ray, parallel to the axis, and a lens whose focal length may vary.
-ray = Ray(x=10 * mm, theta=0.0)
+ray = Ray.from_angle(x=10 * mm, theta=0.0, wavelength=1064e-9)
 lens = ThinLens(f=200 * mm).variable(f=(50 * mm, 500 * mm))
 image_plane = Plane(label="Image plane")
 
@@ -1203,11 +1205,12 @@ you compare what each source model tells you about the same layout.
 
 ```py
 from diffractix import GaussianBeam, Ray, RayBundle, Space, System, ThinLens
+from diffractix.plotting import plot_layout
 from diffractix.units import mm, mrad, nm
 
 def make_plots():
     sources = {
-        "Single ray": Ray(x=-0.5 * mm, theta=15 * mrad),
+        "Single ray": Ray.from_angle(x=-0.5 * mm, theta=15 * mrad, wavelength=1064e-9),
         "Parallel ray bundle": RayBundle.parallel(radius=1.3 * mm, count=15),
         "Gaussian beam": GaussianBeam.from_waist(w0=0.3 * mm, wavelength=1064 * nm),
     }
@@ -1219,15 +1222,14 @@ def make_plots():
             Space(d=180 * mm),
             source=source,
         )
-        figure, axes = system.build().run().plot()
-        axes.set_title(title)
+        figure, axes = plot_layout(system.build().run(), title=title)
         figures.append(figure)
     return figures
 ```
 
 ### Display the figures {#display-the-figures}
 
-`system.build().run().plot()` returns the Matplotlib figure and axes. The script
+`plot_layout(system.build().run())` returns the Matplotlib figure and axes. The script
 sets a title on each axes and calls `plt.show()` once to display all three
 figures. You can use `figure.savefig("trace.png")` to save a figure.
 
@@ -1808,7 +1810,7 @@ Examples:
 >>> from diffractix.units import mm
 >>> system = System(
 ...     ThinLens(f=100 * mm), Space(d=100 * mm),
-...     source=Ray(x=1 * mm, theta=0),
+...     source=Ray.from_angle(x=1 * mm, theta=0, wavelength=1064e-9),
 ... )
 >>> round(float(system.build().run().final.x), 9)
 0.0
@@ -1923,7 +1925,7 @@ A lens placed at an absolute position gets a generated gap in front of it:
 >>> from diffractix import Ray, System, ThinLens
 >>> from diffractix.units import mm
 >>> lens = ThinLens(f=50 * mm)
->>> system = System(source=Ray(x=0, theta=0)).add(lens, z=30 * mm)
+>>> system = System(source=Ray.from_angle(x=0, theta=0, wavelength=1064e-9)).add(lens, z=30 * mm)
 >>> round(float(system.build().run()[lens].z_start) / mm, 9)
 30.0
 ```
@@ -2222,7 +2224,7 @@ A ray parallel to the axis crosses it one focal length behind the lens:
 ```pycon
 >>> from diffractix import Ray, Space, System, ThinLens
 >>> from diffractix.units import mm
->>> system = System(ThinLens(f=100 * mm), Space(d=100 * mm), source=Ray(x=1 * mm, theta=0))
+>>> system = System(ThinLens(f=100 * mm), Space(d=100 * mm), source=Ray.from_angle(x=1 * mm, theta=0, wavelength=1064e-9))
 >>> round(float(system.build().run().final.x) / mm, 9)
 0.0
 ```
@@ -2796,7 +2798,7 @@ Examples:
 ```pycon
 >>> from diffractix import Ray, System, Telescope
 >>> from diffractix.units import mm
->>> system = System(Telescope(f1=50 * mm, f2=100 * mm), source=Ray(x=1 * mm, theta=0))
+>>> system = System(Telescope(f1=50 * mm, f2=100 * mm), source=Ray.from_angle(x=1 * mm, theta=0, wavelength=1064e-9))
 >>> round(float(system.build().run().final.x) / mm, 9)
 -2.0
 ```
@@ -3075,7 +3077,7 @@ Examples:
 ```pycon
 >>> from diffractix import Ray, Space, System
 >>> from diffractix.units import mm, mrad
->>> ray = Ray(x=1 * mm, theta=2 * mrad)
+>>> ray = Ray.from_angle(x=1 * mm, theta=2 * mrad, wavelength=1064e-9)
 >>> result = System(Space(d=100 * mm), source=ray).build().run()
 >>> round(float(result.final.x) / mm, 6)
 1.2
@@ -3658,7 +3660,7 @@ Return a readable summary: wavelength, radius and curvature here, and the waist.
 
 Plot this beam's envelope around its position and show it.
 
-For whole systems use `result.plot()` instead.
+For whole systems use `diffractix.plotting.plot_layout(result)` instead.
 
 Parameters:
 
@@ -4199,7 +4201,7 @@ Examples:
 ```pycon
 >>> from diffractix import Ray, Space, System, ThinLens
 >>> from diffractix.units import mm
->>> system = System(ThinLens(f=100 * mm), Space(d=100 * mm), source=Ray(x=1 * mm, theta=0))
+>>> system = System(ThinLens(f=100 * mm), Space(d=100 * mm), source=Ray.from_angle(x=1 * mm, theta=0, wavelength=1064e-9))
 >>> result = system.build().run()
 >>> round(float(result.final.x), 9)
 0.0
@@ -4224,7 +4226,7 @@ Examples:
 ```pycon
 >>> from diffractix import Parameter, Ray, Space, System
 >>> space = Space(d=Parameter(0.05).variable())
->>> simulation = System(space, source=Ray(x=0, theta=0)).build()
+>>> simulation = System(space, source=Ray.from_angle(x=0, theta=0, wavelength=1064e-9)).build()
 >>> guess = simulation.initial_values
 >>> guess[space.d] = 0.08
 >>> float(simulation.run(theta=guess.values)[space].z_end)
@@ -4405,7 +4407,7 @@ Examples:
 ```pycon
 >>> from diffractix import Ray, Space, System, ThinLens
 >>> lens = ThinLens(f=0.1)
->>> result = System(lens, source=Ray(x=1e-3, theta=0)).build().run()
+>>> result = System(lens, source=Ray.from_angle(x=1e-3, theta=0, wavelength=1064e-9)).build().run()
 >>> float(result[lens].before.x), float(result[lens].after.x)
 (0.001, 0.001)
 ```
@@ -4503,7 +4505,7 @@ Find the distance after a lens where a ray crosses the axis:
 ```pycon
 >>> from diffractix import Parameter, Ray, Solver, Space, System, ThinLens
 >>> space = Space(d=Parameter(0.05).variable())
->>> system = System(ThinLens(f=0.1), space, source=Ray(x=1e-3, theta=0))
+>>> system = System(ThinLens(f=0.1), space, source=Ray.from_angle(x=1e-3, theta=0, wavelength=1064e-9))
 >>> simulation = system.build()
 >>> sim = simulation.symbolic
 >>> solver = Solver(simulation).target(value=sim.final.x, target=0.0, scale=1e-3)
@@ -4658,7 +4660,7 @@ Examples:
 >>> from diffractix import Parameter, Ray, Solver, Space, System
 >>> from diffractix.units import mm
 >>> distance = Parameter(0.05).variable()
->>> solver = Solver(System(Space(d=distance), source=Ray(x=0, theta=0.01, n=1)))
+>>> solver = Solver(System(Space(d=distance), source=Ray.from_angle(x=0, theta=0.01, n=1, wavelength=1064e-9)))
 >>> solver = solver.target(value=lambda sim: sim.final.x, target=2 * mm)
 >>> solution = solver.solve()
 >>> round(float(solution.value(distance)), 6)
@@ -4886,7 +4888,7 @@ Examples:
 >>> from diffractix import Parameter, Ray, Solver, Space, System
 >>> from diffractix.units import mm
 >>> distance = Parameter(0.05).variable()
->>> solver = Solver(System(Space(d=distance), source=Ray(x=0, theta=0.01, n=1)))
+>>> solver = Solver(System(Space(d=distance), source=Ray.from_angle(x=0, theta=0.01, n=1, wavelength=1064e-9)))
 >>> solver = solver.target(value=lambda sim: sim.final.x, target=2 * mm)
 >>> solution = solver.solve()
 >>> solution.success, round(float(solution.value(distance)), 6)

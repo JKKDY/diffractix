@@ -57,6 +57,18 @@ def _apply_options(optimizer, options):
             raise ValueError(f"Unknown NLopt option {name!r}.")
 
 
+def _last_finite_point(problem, points):
+    """Return the latest of ``points`` where the problem still evaluates, or ``None``."""
+    for x in reversed(points):
+        try:
+            problem.objective(x)
+            problem.constraints(x)
+        except ValueError:
+            continue
+        return x
+    return None
+
+
 def solve_nlopt(
     problem: Problem,
     method: str | None = None,
@@ -77,11 +89,15 @@ def solve_nlopt(
     optimizer.set_lower_bounds(problem.x_lower)
     optimizer.set_upper_bounds(problem.x_upper)
 
+    evaluated = []
+
     def objective(x, grad):
         if grad.size:
             grad[:] = np.asarray(problem.gradient(x))
 
-        return float(problem.objective(x))
+        value = float(problem.objective(x))
+        evaluated.append(np.array(x))
+        return value
 
     optimizer.set_min_objective(objective)
 
@@ -162,7 +178,32 @@ def solve_nlopt(
 
     _apply_options(optimizer, options)
 
-    x = optimizer.optimize(problem.x0)
+    try:
+        x = optimizer.optimize(problem.x0)
+    except (nlopt.RoundoffLimited, ValueError) as error:
+        # NLopt raises where its search cannot go on, for example toward a requirement
+        # that cannot be met. That is a failed solve; other errors are the caller's.
+        roundoff = isinstance(error, nlopt.RoundoffLimited)
+        if not roundoff and "non-finite" not in str(error):
+            raise
+        x = _last_finite_point(problem, evaluated)
+        if x is None:  # The starting point itself cannot be evaluated.
+            raise
+        reason = "Roundoff errors limited progress." if roundoff else str(error)
+        status = optimizer.last_optimize_result()
+        return SolverResult(
+            x=x,
+            success=False,
+            cost=float(problem.objective(x)),
+            message=f"NLopt stopped: {reason}",
+            function_evaluations=optimizer.get_numevals(),
+            raw={
+                "status": status,
+                "algorithm": optimizer.get_algorithm_name(),
+                "evaluations": optimizer.get_numevals(),
+            },
+            scaling=problem.scaling,
+        )
 
     status = optimizer.last_optimize_result()
 

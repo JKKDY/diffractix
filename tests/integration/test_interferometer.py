@@ -253,3 +253,53 @@ def test_linear_segment_add_and_impossible_3d_layout_validation():
     sys_cyc.connect(arm, bs_cyc.in_b)
     with pytest.raises(dx.SystemValidationError, match="cycle"):
         sys_cyc.build()
+
+
+def _splitter_port(source, port):
+    """``source`` at a 45 degree splitter, or at the element that the port stands for."""
+    system = dx.System()
+    laser = system.add_source(source)
+    detector = dx.Plane()
+    if port in ("transmitted", "reflected"):
+        splitter = dx.BeamSplitter()
+        system.connect(laser, splitter.in_a, d=40 * mm)
+        system.connect(getattr(splitter, port), detector, d=60 * mm)
+    else:
+        element = dx.Mirror() if port == "mirror" else dx.Plane()
+        system.connect(laser, element, d=40 * mm, angle=45 * deg if port == "mirror" else None)
+        system.connect(element, detector, d=60 * mm)
+    return system.build(record="all").run()[detector].after
+
+
+@pytest.mark.parametrize("port, element", [("transmitted", "plane"), ("reflected", "mirror")])
+def test_splitter_ports_take_the_beam_like_a_plane_and_a_mirror(port, element):
+    """A decentred, tilted beam leaves each port as it leaves a plane or a flat mirror."""
+    jones = np.array([0.6, 0.8])
+    beam = GaussianBeam.from_waist(
+        w0=(0.4 * mm, 0.9 * mm), wavelength=1064 * nm, centroid=[1 * mm, 2 * mm, 5e-3, 2e-3], jones=jones
+    )
+    ray = dx.Ray.from_angle(x=1 * mm, y=2 * mm, theta=5e-3, phi=2e-3, wavelength=1064 * nm, jones=jones)
+
+    out, expected = _splitter_port(beam, port), _splitter_port(beam, element)
+    np.testing.assert_allclose(out.centroid, expected.centroid, atol=1e-12)
+    np.testing.assert_allclose(out.Q_inv, expected.Q_inv, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out.jones, expected.jones, atol=1e-12)
+    np.testing.assert_allclose(out.opl, expected.opl, rtol=1e-12)
+
+    traced, expected = _splitter_port(ray, port), _splitter_port(ray, element)
+    for name in ("x", "y", "dx", "dy", "dz", "opl"):
+        np.testing.assert_allclose(getattr(traced, name), getattr(expected, name), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(traced.jones, expected.jones, atol=1e-12)
+
+
+def test_mach_zehnder_keeps_interfering_with_a_decentred_beam():
+    """Both arms mirror the beam the same number of times, modulo two, at each output."""
+    x0, y0 = 0.3 * mm, -0.2 * mm
+    beam = GaussianBeam.from_waist(w0=1.0 * mm, wavelength=1064 * nm, centroid=[x0, y0, 0.0, 0.0])
+    system, _, _, _, _, det_t, det_r = _build_mach_zehnder(beam)
+    result = system.build(record="all").run()
+
+    np.testing.assert_allclose(result[det_r].after.power, result.source.power, rtol=1e-9)
+    np.testing.assert_allclose(result[det_t].after.power, 0.0, atol=1e-12)
+    np.testing.assert_allclose(result[det_r].after.centroid[:2], [x0, y0], atol=1e-12)
+    np.testing.assert_allclose(result[det_t].after.centroid[:2], [-x0, y0], atol=1e-12)

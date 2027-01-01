@@ -10,7 +10,7 @@ metadata objects rather than recreating an obsolete Simulation with mocks.
 ## Construction and declarative model
 
 ```python
-source = Ray(x=1e-3, theta=0.01, n=1.0)
+source = Ray.from_angle(x=1e-3, theta=0.01, n=1.0)
 lens = ThinLens(f=0.1)
 model = System(Space(d=0.05), lens, source=source)
 model.add(Plane(label="Image"), z=0.2)

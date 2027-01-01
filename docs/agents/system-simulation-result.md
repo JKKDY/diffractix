@@ -221,9 +221,10 @@ model constraints and parameter bounds within the reporting tolerance.
 
 ## Plot a result
 
-result.plot(ax=None, show_elements=True, show_axis=True) and
-from diffractix.plotting import plot; plot(result, ...) are equivalent public
-entry points. Both return (figure, axes) and do not call show() or save files.
+from diffractix.plotting import plot_layout, plot; plot_layout(result) draws the
+bench in the world x-z plane (plane="yz" for the other), and plot(result, ax=None,
+show_elements=True) is a shorter entry point to it. Both return (figure, axes) and
+do not call show() or save files. A result has no plot() method.
 Matplotlib is imported lazily. Plotting supports concrete Ray, RayBundle and
 GaussianBeam results, including numerical subclasses. z is shown in metres and
 transverse quantities in millimetres. Bundles show up to 41 rays.

@@ -600,6 +600,62 @@ def _compile_scc_chains(
     return lin_stages, drift_stages, out_fam
 
 
+def _compile_scc_port_stages(
+    bs_nodes: list[int],
+    in_edges: dict[int, dict[str, _NormEdge]],
+    port_out_pose: Mapping[tuple[int, str], tuple[Frame, Node]],
+    resolved_bs: Mapping[int, _ResolvedBS],
+    bindings: dict[Any, Any],
+    fam: Any,
+    ctx: CompileContext,
+    splitter_port_stages_fn: Callable[..., list[CompiledStage]],
+) -> dict[tuple[int, str, str], list[CompiledStage]]:
+    """Compile splitter port mirroring/projection stages for every incoming port in an SCC."""
+    ports: dict[tuple[int, str, str], list[CompiledStage]] = {}
+    if fam.produces is not GaussianBeam:
+        return ports
+    for bs_id in bs_nodes:
+        inc = in_edges.get(bs_id, {})
+        rbs = resolved_bs[bs_id]
+        for pname in ("in_a", "in_b"):
+            if pname not in inc:
+                continue
+            edge = inc[pname]
+            f_in, n_in = port_out_pose[(edge.src_id, edge.src_port)]
+            if edge.d is not None:
+                f_in = f_in.translated(dz=edge.d)
+            for out_port, f_out, reflect in (
+                ("transmitted", rbs.frame_t, pname == "in_b"),
+                ("reflected", rbs.frame_r, pname == "in_a"),
+            ):
+                ports[(bs_id, pname, out_port)] = splitter_port_stages_fn(
+                    fam,
+                    f_in,
+                    rbs.frame,
+                    f_out,
+                    n_in,
+                    reflect=reflect,
+                    ctx=ctx,
+                    bindings=bindings,
+                )
+    return ports
+
+
+def _apply_port_stages(
+    ports_map: Mapping[tuple[int, str, str], Sequence[CompiledStage]],
+    bs_id: int,
+    in_port: str,
+    out_port: str,
+    state: OpticalState,
+    values: tuple[Any, ...],
+    fallback_frame: Frame,
+) -> OpticalState:
+    stages = ports_map.get((bs_id, in_port, out_port), ())
+    if stages:
+        return _run_stages_quiet(stages, state, values)
+    return replace(state, frame=fallback_frame)
+
+
 def _validate_entry_consistency(entries: Sequence[OpticalState], family_kind: str) -> None:
     """Validate that all external entries entering a cyclic SCC share consistent mode parameters."""
     ref = entries[0]
@@ -648,6 +704,7 @@ def compile_cyclic_scc(
     compile_chain_fn: Callable[..., tuple[list[tuple[CompiledStage, Any]], Any]],
     make_ed_fn: Callable[..., ElementData],
     tag_coherence_fn: Callable[[OpticalState, Any], OpticalState],
+    splitter_port_stages_fn: Callable[..., list[CompiledStage]],
     probe_port_states: Mapping[tuple[int, str], OpticalState],
     *,
     escalate: bool,
@@ -763,6 +820,10 @@ def compile_cyclic_scc(
             needs_modal = True
 
         if not needs_modal:
+            p_ports = _compile_scc_port_stages(
+                bs_nodes, in_edges, port_out_pose, resolved_bs, bindings,
+                gaussian_family, probe_ctx, splitter_port_stages_fn,
+            )
             p_values = _eval_program_for_ctx(probe_ctx, bindings)
             port_g_ref: dict[tuple[int, str], GaussianBeam] = {}
             ext_drifted: list[tuple[_ExternalEntrySpec, GaussianBeam]] = []
@@ -774,8 +835,13 @@ def compile_cyclic_scc(
                 rbs = resolved_bs[ext.dst_bs_id]
                 ft_num = rbs.frame_t.numeric(bindings)
                 fr_num = rbs.frame_r.numeric(bindings)
-                port_g_ref.setdefault((ext.dst_bs_id, "transmitted"), replace(st_d, frame=ft_num))
-                port_g_ref.setdefault((ext.dst_bs_id, "reflected"), replace(st_d, frame=fr_num))
+                for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                    if (ext.dst_bs_id, out_port) not in port_g_ref:
+                        out_st = _apply_port_stages(
+                            p_ports, ext.dst_bs_id, ext.dst_port, out_port, st_d, p_values, f_num
+                        )
+                        assert isinstance(out_st, GaussianBeam)
+                        port_g_ref[(ext.dst_bs_id, out_port)] = out_st
 
             changed = True
             while changed:
@@ -789,19 +855,34 @@ def compile_cyclic_scc(
                         cur = _run_stages_quiet(p_lin[lid], cur, p_values)
                     cur = _run_stages_quiet(p_drift.get(ie.drift_key, ()), cur, p_values)
                     rbs_dst = resolved_bs[ie.dst_bs_id]
-                    if (ie.dst_bs_id, "transmitted") not in port_g_ref:
-                        port_g_ref[(ie.dst_bs_id, "transmitted")] = replace(cur, frame=rbs_dst.frame_t.numeric(bindings))
-                        port_g_ref[(ie.dst_bs_id, "reflected")] = replace(cur, frame=rbs_dst.frame_r.numeric(bindings))
-                        changed = True
+                    ft_num = rbs_dst.frame_t.numeric(bindings)
+                    fr_num = rbs_dst.frame_r.numeric(bindings)
+                    for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                        if (ie.dst_bs_id, out_port) not in port_g_ref:
+                            out_st = _apply_port_stages(
+                                p_ports, ie.dst_bs_id, ie.dst_port, out_port, cur, p_values, f_num
+                            )
+                            assert isinstance(out_st, GaussianBeam)
+                            port_g_ref[(ie.dst_bs_id, out_port)] = out_st
+                            changed = True
 
             # Validate every external entry and every internal edge against port_g_ref.
             for ext, st_d in ext_drifted:
-                ref = port_g_ref[(ext.dst_bs_id, "transmitted")]
-                if not (
-                    _arrays_close_concrete(st_d.Q_inv, ref.Q_inv, rtol=1e-4, atol=1e-7)
-                    and _arrays_close_concrete(st_d.centroid, ref.centroid, rtol=1e-4, atol=1e-7)
-                ):
-                    needs_modal = True
+                rbs = resolved_bs[ext.dst_bs_id]
+                ft_num = rbs.frame_t.numeric(bindings)
+                fr_num = rbs.frame_r.numeric(bindings)
+                for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                    cand = _apply_port_stages(
+                        p_ports, ext.dst_bs_id, ext.dst_port, out_port, st_d, p_values, f_num
+                    )
+                    ref = port_g_ref[(ext.dst_bs_id, out_port)]
+                    if not (
+                        _arrays_close_concrete(cand.Q_inv, ref.Q_inv, rtol=1e-4, atol=1e-7)
+                        and _arrays_close_concrete(cand.centroid, ref.centroid, rtol=1e-4, atol=1e-7)
+                    ):
+                        needs_modal = True
+                        break
+                if needs_modal:
                     break
 
             if not needs_modal:
@@ -810,12 +891,21 @@ def compile_cyclic_scc(
                     for lid in ie.lin_ids:
                         cur = _run_stages_quiet(p_lin[lid], cur, p_values)
                     cur = _run_stages_quiet(p_drift.get(ie.drift_key, ()), cur, p_values)
-                    ref = port_g_ref[(ie.dst_bs_id, "transmitted")]
-                    if not (
-                        _arrays_close_concrete(cur.Q_inv, ref.Q_inv, rtol=1e-4, atol=1e-7)
-                        and _arrays_close_concrete(cur.centroid, ref.centroid, rtol=1e-4, atol=1e-7)
-                    ):
-                        needs_modal = True
+                    rbs_dst = resolved_bs[ie.dst_bs_id]
+                    ft_num = rbs_dst.frame_t.numeric(bindings)
+                    fr_num = rbs_dst.frame_r.numeric(bindings)
+                    for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                        cand = _apply_port_stages(
+                            p_ports, ie.dst_bs_id, ie.dst_port, out_port, cur, p_values, f_num
+                        )
+                        ref = port_g_ref[(ie.dst_bs_id, out_port)]
+                        if not (
+                            _arrays_close_concrete(cand.Q_inv, ref.Q_inv, rtol=1e-4, atol=1e-7)
+                            and _arrays_close_concrete(cand.centroid, ref.centroid, rtol=1e-4, atol=1e-7)
+                        ):
+                            needs_modal = True
+                            break
+                    if needs_modal:
                         break
 
         if needs_modal:
@@ -841,6 +931,10 @@ def compile_cyclic_scc(
 
     compiled_linear.update(scc_lin)
     compiled_edge_drifts.update(scc_drifts)
+    scc_ports = _compile_scc_port_stages(
+        bs_nodes, in_edges, port_out_pose, resolved_bs, bindings,
+        effective_fam, ctx, splitter_port_stages_fn,
+    )
 
     for bs_id in bs_nodes:
         obj = nodes_by_id[bs_id]
@@ -1017,29 +1111,42 @@ def compile_cyclic_scc(
 
         # 2. Propagate reference probe state along SCC spanning tree to get per-port frames/n/Q_inv/qx/qy.
         port_ref: dict[tuple[int, str], OpticalState] = {}
-        for bs_id, _, st_d in all_entry_states:
+        for bs_id, dst_port, st_d in all_entry_states:
             _, _, ft, ft_slots, fr, fr_slots, _ = compiled_bs[bs_id]
             ft_num = ft.with_values(ft_slots, values)
             fr_num = fr.with_values(fr_slots, values)
-            if (bs_id, "transmitted") not in port_ref:
-                port_ref[(bs_id, "transmitted")] = replace(st_d, frame=ft_num)
-                port_ref[(bs_id, "reflected")] = replace(st_d, frame=fr_num)
+            for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                if (bs_id, out_port) not in port_ref:
+                    port_ref[(bs_id, out_port)] = (
+                        _apply_port_stages(scc_ports, bs_id, dst_port, out_port, st_d, values, f_num)
+                        if family_kind == "gaussian"
+                        else replace(st_d, frame=f_num)
+                    )
 
         changed = True
         while changed:
             changed = False
             for ie in int_edges:
                 src_key = (ie.src_bs_id, ie.src_port)
-                if src_key not in port_ref or (ie.dst_bs_id, "transmitted") in port_ref:
+                if src_key not in port_ref:
+                    continue
+                if (ie.dst_bs_id, "transmitted") in port_ref and (ie.dst_bs_id, "reflected") in port_ref:
                     continue
                 cur = _run_internal_edge(ie, port_ref[src_key], values)
                 _, _, ft, ft_slots, fr, fr_slots, _ = compiled_bs[ie.dst_bs_id]
-                port_ref[(ie.dst_bs_id, "transmitted")] = replace(cur, frame=ft.with_values(ft_slots, values))
-                port_ref[(ie.dst_bs_id, "reflected")] = replace(cur, frame=fr.with_values(fr_slots, values))
-                changed = True
+                ft_num = ft.with_values(ft_slots, values)
+                fr_num = fr.with_values(fr_slots, values)
+                for out_port, f_num in (("transmitted", ft_num), ("reflected", fr_num)):
+                    if (ie.dst_bs_id, out_port) not in port_ref:
+                        port_ref[(ie.dst_bs_id, out_port)] = (
+                            _apply_port_stages(scc_ports, ie.dst_bs_id, ie.dst_port, out_port, cur, values, f_num)
+                            if family_kind == "gaussian"
+                            else replace(cur, frame=f_num)
+                        )
+                        changed = True
 
-        # 3. Extract (block_dim, block_dim) linear transfer matrix T for each internal edge.
-        edge_blocks: dict[tuple[int, str, int, str], Any] = {}
+        # 3. Extract (block_dim, block_dim) linear transfer matrix T for each internal edge & output port.
+        edge_blocks: dict[tuple[int, str, int, str], tuple[Any, Any]] = {}
         wl_ref = primary_entry.wavelength
         k_vac = (2.0 * np.pi) / wl_ref
 
@@ -1074,7 +1181,7 @@ def compile_cyclic_scc(
                         j_out = xp.asarray(np.array([1.0 + 0j, 0.0 + 0j])) if out.jones is None else out.jones
                         cols.append((out.amplitude * phasor) * j_out)
                     T_blk = xp.stack(cols, axis=1)
-                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = T_blk
+                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = (T_blk, T_blk)
 
         elif family_kind == "gaussian":
             assert isinstance(primary_entry, GaussianBeam)
@@ -1082,26 +1189,42 @@ def compile_cyclic_scc(
             for ie in int_edges:
                 ref_src = port_ref[(ie.src_bs_id, ie.src_port)]
                 assert isinstance(ref_src, GaussianBeam)
+                _, _, ft, ft_slots, fr, fr_slots, _ = compiled_bs[ie.dst_bs_id]
+                ft_num = ft.with_values(ft_slots, values)
+                fr_num = fr.with_values(fr_slots, values)
                 if not use_jones:
                     unit_g = replace(ref_src, amplitude=1.0 + 0j, log_a=0.0j, opl=0.0, jones=None)
-                    out = _run_internal_edge(ie, unit_g, values)
-                    assert isinstance(out, GaussianBeam)
-                    phasor, _ = reduced_phasor(k_vac * out.opl, 0.0)
-                    T_blk = out.amplitude * phasor
+                    cur = _run_internal_edge(ie, unit_g, values)
+                    out_t = _apply_port_stages(scc_ports, ie.dst_bs_id, ie.dst_port, "transmitted", cur, values, ft_num)
+                    out_r = _apply_port_stages(scc_ports, ie.dst_bs_id, ie.dst_port, "reflected", cur, values, fr_num)
+                    assert isinstance(out_t, GaussianBeam) and isinstance(out_r, GaussianBeam)
+                    phasor_t, _ = reduced_phasor(k_vac * out_t.opl, 0.0)
+                    phasor_r, _ = reduced_phasor(k_vac * out_r.opl, 0.0)
+                    T_blk_t = out_t.amplitude * phasor_t
+                    T_blk_r = out_r.amplitude * phasor_r
                 else:
-                    cols = []
+                    cols_t: list[Any] = []
+                    cols_r: list[Any] = []
                     for j_vec in (
                         xp.asarray(np.array([1.0 + 0j, 0.0 + 0j])),
                         xp.asarray(np.array([0.0 + 0j, 1.0 + 0j])),
                     ):
                         unit_g = replace(ref_src, amplitude=1.0 + 0j, log_a=0.0j, opl=0.0, jones=j_vec)
-                        out = _run_internal_edge(ie, unit_g, values)
-                        assert isinstance(out, GaussianBeam)
-                        phasor, _ = reduced_phasor(k_vac * out.opl, 0.0)
-                        j_out = xp.asarray(np.array([1.0 + 0j, 0.0 + 0j])) if out.jones is None else out.jones
-                        cols.append((out.amplitude * phasor) * j_out)
-                    T_blk = xp.stack(cols, axis=1)
-                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = T_blk
+                        cur = _run_internal_edge(ie, unit_g, values)
+                        for out_port, f_num, cols_out in (
+                            ("transmitted", ft_num, cols_t),
+                            ("reflected", fr_num, cols_r),
+                        ):
+                            out_p = _apply_port_stages(
+                                scc_ports, ie.dst_bs_id, ie.dst_port, out_port, cur, values, f_num
+                            )
+                            assert isinstance(out_p, GaussianBeam)
+                            phasor, _ = reduced_phasor(k_vac * out_p.opl, 0.0)
+                            j_out = xp.asarray(np.array([1.0 + 0j, 0.0 + 0j])) if out_p.jones is None else out_p.jones
+                            cols_out.append((out_p.amplitude * phasor) * j_out)
+                    T_blk_t = xp.stack(cols_t, axis=1)
+                    T_blk_r = xp.stack(cols_r, axis=1)
+                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = (T_blk_t, T_blk_r)
 
         else:
             assert isinstance(primary_entry, ModalBeam)
@@ -1164,7 +1287,8 @@ def compile_cyclic_scc(
                         )
                         for m_idx in range(n_modes)
                     ]
-                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = xp.stack(cols, axis=1)
+                T_blk_m = xp.stack(cols, axis=1)
+                edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)] = (T_blk_m, T_blk_m)
 
         # 4. Assemble block matrix M of shape (sys_dim, sys_dim).
         zero_blk = 0.0 + 0.0j if block_dim == 1 else np.zeros((block_dim, block_dim), dtype=complex)
@@ -1176,14 +1300,14 @@ def compile_cyclic_scc(
             bs_coeffs[bs_id] = bs_el.with_values(bs_slots, values).scattering_coefficients()
 
         for ie in int_edges:
-            T_blk = edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)]
+            T_blk_t, T_blk_r = edge_blocks[(ie.src_bs_id, ie.src_port, ie.dst_bs_id, ie.dst_port)]
             t_a, r_ab, r_ba, t_b = bs_coeffs[ie.dst_bs_id]
             c_col = port_idx[(ie.src_bs_id, ie.src_port)]
             row_t = port_idx[(ie.dst_bs_id, "transmitted")]
             row_r = port_idx[(ie.dst_bs_id, "reflected")]
             w_t, w_r = (t_a, r_ba) if ie.dst_port == "in_a" else (r_ab, t_b)
-            blocks[row_t][c_col] = blocks[row_t][c_col] + w_t * T_blk
-            blocks[row_r][c_col] = blocks[row_r][c_col] + w_r * T_blk
+            blocks[row_t][c_col] = blocks[row_t][c_col] + w_t * T_blk_t
+            blocks[row_r][c_col] = blocks[row_r][c_col] + w_r * T_blk_r
 
         M_mat = _assemble_block_matrix(blocks, block_dim)
         A_mat = np.eye(sys_dim, dtype=complex) - M_mat
@@ -1219,13 +1343,24 @@ def compile_cyclic_scc(
         for cid in cid_order:
             b_vecs = [zero_vec for _ in range(n_ports)]
             for bs_id, dst_port, st_d in entries_by_cid[cid]:
-                v_in = _entry_to_vec(st_d)
                 t_a, r_ab, r_ba, t_b = bs_coeffs[bs_id]
                 row_t = port_idx[(bs_id, "transmitted")]
                 row_r = port_idx[(bs_id, "reflected")]
                 w_t, w_r = (t_a, r_ba) if dst_port == "in_a" else (r_ab, t_b)
-                b_vecs[row_t] = b_vecs[row_t] + w_t * v_in
-                b_vecs[row_r] = b_vecs[row_r] + w_r * v_in
+                if family_kind == "gaussian":
+                    _, _, ft, ft_slots, fr, fr_slots, _ = compiled_bs[bs_id]
+                    st_t = _apply_port_stages(
+                        scc_ports, bs_id, dst_port, "transmitted", st_d, values, ft.with_values(ft_slots, values)
+                    )
+                    st_r = _apply_port_stages(
+                        scc_ports, bs_id, dst_port, "reflected", st_d, values, fr.with_values(fr_slots, values)
+                    )
+                    b_vecs[row_t] = b_vecs[row_t] + w_t * _entry_to_vec(st_t)
+                    b_vecs[row_r] = b_vecs[row_r] + w_r * _entry_to_vec(st_r)
+                else:
+                    v_in = _entry_to_vec(st_d)
+                    b_vecs[row_t] = b_vecs[row_t] + w_t * v_in
+                    b_vecs[row_r] = b_vecs[row_r] + w_r * v_in
             b_cols.append(_assemble_block_vector(b_vecs, block_dim))
 
         B_solve = b_cols[0] if len(cid_order) == 1 else xp.stack(b_cols, axis=1)

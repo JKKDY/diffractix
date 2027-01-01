@@ -561,3 +561,237 @@ def test_gaussian_grin_abcd_opl_and_ad_safety():
     C_flat = xp.zeros((2, 2))
     with pytest.raises(ValueError, match="Total internal reflection"):
         abcd_oblique_interface(1.5, 1.0, C_flat, theta_i=60.0 * deg)
+
+
+# ---------------------------------------------------------------------------
+# Element poses: the Gaussian central ray and widths follow the element frames
+# ---------------------------------------------------------------------------
+
+
+def _through(source, elements):
+    """Run ``source`` through ``(element, frame)`` pairs."""
+    system = dx.System(source=source)
+    for element, frame in elements:
+        system.add(element, frame=frame)
+    return system.build(record="all").run()
+
+
+@pytest.mark.parametrize("element, frame", [
+    (dx.ThinLens(f=50 * mm), Frame(x=1 * mm, z=100 * mm)),
+    (dx.ThinLens(f=50 * mm), Frame(y=-1 * mm, z=100 * mm)),
+    (dx.Mirror(R=200 * mm), Frame(x=1 * mm, z=100 * mm)),
+    (dx.Mirror(), Frame(z=100 * mm)),
+    (dx.Plane(), Frame(x=1 * mm, z=100 * mm, roll=30 * deg)),
+    (dx.Interface(n1=1.0, n2=1.5, R=200 * mm), Frame(x=1 * mm, z=100 * mm)),
+    (dx.Mirror(), Frame(x=1 * mm, z=100 * mm, yaw=20 * deg, pitch=-15 * deg, roll=40 * deg)),
+])
+def test_central_ray_through_posed_element_matches_the_ray(element, frame):
+    """The centroid is expressed in the element frame, as for a geometric ray."""
+    x0, y0 = 0.3 * mm, -0.2 * mm
+    beam = GaussianBeam.from_waist(w0=0.5 * mm, wavelength=1064 * nm, centroid=[x0, y0, 0.0, 0.0])
+    ray = dx.Ray(x=x0, y=y0, wavelength=1064 * nm)
+    detector = dx.Plane(label="detector")
+
+    results = []
+    for source in (beam, ray):
+        system = dx.System(source=source)
+        system.add(element, frame=frame)
+        system.add(detector, d=80 * mm)
+        results.append(system.build(record="all").run().final)
+    gaussian, geometric = results
+
+    slopes = [geometric.dx / geometric.dz, geometric.dy / geometric.dz]
+    # The ray is not paraxial, so the two differ by terms of the order of the angle squared.
+    np.testing.assert_allclose(gaussian.centroid[:2], [geometric.x, geometric.y], rtol=1e-3, atol=1e-12)
+    np.testing.assert_allclose(gaussian.centroid[2:], slopes, rtol=1e-3, atol=1e-12)
+
+
+def _lab_q_inv(beam):
+    """``Q_inv`` of a beam that travels along +z, in the global x-y axes."""
+    axes = np.asarray(beam.frame.rotation_matrix(), dtype=float)[:2, :2]
+    return axes @ np.asarray(beam.Q_inv) @ axes.T
+
+
+def _window(frame):
+    return [
+        (dx.Interface(n1=1.0, n2=1.5), frame),
+        (dx.Interface(n1=1.5, n2=1.0), frame.translated(dz=10 * mm)),
+    ]
+
+
+@pytest.mark.parametrize("roll", [90 * deg, 30 * deg])
+@pytest.mark.parametrize("elements", [
+    lambda frame: [(dx.Plane(), frame)],
+    lambda frame: [(dx.ThinLens(f=80 * mm), frame)],
+    _window,
+], ids=["plane", "lens", "window"])
+def test_roll_of_a_round_element_leaves_the_beam_unchanged(elements, roll):
+    """An elliptic beam keeps its widths in space; its values are given in the rolled axes."""
+    beam = GaussianBeam.from_waist(w0=(0.3 * mm, 0.9 * mm), wavelength=1064 * nm)
+    plain = _through(beam, elements(Frame(z=50 * mm))).final
+    rolled = _through(beam, elements(Frame(z=50 * mm, roll=roll))).final
+
+    np.testing.assert_allclose(float(rolled.frame.roll), roll, rtol=1e-12)
+    np.testing.assert_allclose(_lab_q_inv(rolled), _lab_q_inv(plain), rtol=1e-10, atol=1e-9)
+
+
+def test_roll_turns_a_cylindrical_lens():
+    """A cylindrical lens rolled by 90 degrees focuses the other axis."""
+    beam = GaussianBeam.from_waist(w0=0.8 * mm, wavelength=1064 * nm)
+    rolled = _through(beam, [
+        (dx.CylindricalLens(fx=80 * mm), Frame(z=50 * mm, roll=90 * deg)),
+        (dx.Plane(), Frame(z=130 * mm, roll=90 * deg)),
+    ]).final
+    plain = _through(beam, [
+        (dx.CylindricalLens(fy=80 * mm), Frame(z=50 * mm)),
+        (dx.Plane(), Frame(z=130 * mm)),
+    ]).final
+
+    np.testing.assert_allclose(_lab_q_inv(rolled), _lab_q_inv(plain), rtol=1e-10, atol=1e-9)
+
+
+@pytest.mark.parametrize("yaw", [0.0, 20 * deg])
+@pytest.mark.parametrize("record", ["all", "final"])
+def test_path_length_stays_geometric_after_an_off_axis_aperture(record, yaw):
+    """A soft aperture makes the centroid complex; distances and path length stay real."""
+    beam = GaussianBeam.from_waist(w0=1.2 * mm, wavelength=1064 * nm, centroid=[0.3 * mm, 0.0, 0.5e-3, 0.0])
+    system = dx.System(source=beam)
+    system.add(dx.GaussianAperture(a=3.0 * mm), z=0.1)
+    system.add(dx.ThinLens(f=0.2), z=0.2)
+    system.add(dx.Plane(label="end"), frame=Frame(z=0.3, yaw=yaw))
+
+    final = system.build(record=record).run().final
+
+    for value in (final.opl, final.frame.x, final.frame.z):
+        assert not np.iscomplexobj(np.asarray(value))
+    # The tilted plane is met off its origin, so the path differs from 0.3 m by the tilt.
+    np.testing.assert_allclose(np.asarray(final.opl), 0.3, rtol=1e-12 if yaw == 0.0 else 1e-2)
+
+
+def test_free_space_after_a_tilted_interface_follows_the_refracted_beam():
+    """Flat interface n = 1.5 at 45 degrees, then 0.1 m along the refracted direction."""
+    n, tilt, before, after = 1.5, 45 * deg, 0.1, 0.1
+    q0 = 0.04j
+    refracted = tilt - np.arcsin(np.sin(tilt) / n)  # beam direction in x-z after the face
+    hit = Frame(z=before)
+    target = Frame(x=after * np.sin(refracted), z=before + after * np.cos(refracted), yaw=tilt)
+    elements = [(dx.Interface(n1=1.0, n2=n), Frame(z=hit.z, yaw=tilt)), (dx.Plane(), target)]
+
+    out = _through(GaussianBeam.from_q(q0, wavelength=1064 * nm), elements).final
+
+    np.testing.assert_allclose(float(out.opl), before + n * after, rtol=1e-12)
+    cos_i, cos_t = np.cos(tilt), np.cos(tilt - refracted)
+    np.testing.assert_allclose(out.qx, n * (cos_t / cos_i) ** 2 * (q0 + before) + after, rtol=1e-10)
+    np.testing.assert_allclose(out.qy, n * (q0 + before) + after, rtol=1e-10)
+    np.testing.assert_allclose(out.centroid, 0.0, atol=1e-12)
+    axis = np.asarray(out.frame.rotation_matrix(), dtype=float)[:, 2]
+    np.testing.assert_allclose(axis, [np.sin(refracted), 0.0, np.cos(refracted)], atol=1e-12)
+
+
+def test_tilted_window_shifts_the_beam_and_restores_its_shape():
+    """A plane-parallel window at 45 degrees gives the textbook lateral shift and no astigmatism."""
+    n, tilt, thickness = 1.5, 45 * deg, 10 * mm
+    q0 = 0.04j
+    front = Frame(z=50 * mm, yaw=tilt)
+    elements = [
+        (dx.Interface(n1=1.0, n2=n), front),
+        (dx.Interface(n1=n, n2=1.0), front.translated(dz=thickness)),
+        (dx.Plane(), Frame(z=200 * mm)),
+    ]
+
+    out = _through(GaussianBeam.from_q(q0, wavelength=1064 * nm), elements).final
+
+    theta_t = np.arcsin(np.sin(tilt) / n)
+    shift = thickness * np.sin(tilt - theta_t) / np.cos(theta_t)
+    np.testing.assert_allclose(out.centroid, [shift, 0.0, 0.0, 0.0], rtol=1e-10, atol=1e-12)
+    inside = thickness / np.cos(theta_t)
+    outside = 200 * mm - (50 * mm + inside * np.cos(tilt - theta_t))
+    np.testing.assert_allclose(out.opl, 50 * mm + n * inside + outside, rtol=1e-10)
+    np.testing.assert_allclose(out.qy, q0 + 50 * mm + inside / n + outside, rtol=1e-10)
+    stretch = (np.cos(tilt) / np.cos(theta_t)) ** 2
+    np.testing.assert_allclose(out.qx, q0 + 50 * mm + stretch * inside / n + outside, rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", ["lens_x", "mirror_yaw"])
+def test_centroid_gradient_with_respect_to_an_element_pose(name):
+    """AD through the pose of a lens, and of a fold mirror whose output lies along the x axis."""
+    beam = GaussianBeam.from_waist(w0=0.5 * mm, wavelength=1064 * nm)
+    system = dx.System(source=beam)
+    if name == "lens_x":
+        value = Parameter(1 * mm, name=name).variable()
+        system.add(dx.ThinLens(f=50 * mm), frame=Frame(x=value, z=100 * mm))
+    else:
+        value = Parameter(45 * deg, name=name).variable()
+        system.add(dx.Mirror(), z=100 * mm, angle=value)
+    system.add(dx.Plane(), d=80 * mm)
+    simulation = system.build(record="final")
+
+    def position(theta):
+        out = simulation.run(theta).final
+        return out.centroid[0] + out.frame.x + 0.3 * out.frame.z
+
+    theta = np.asarray(simulation._initial_values, dtype=float)
+    step = 1e-6
+    expected = (float(position(theta + step)) - float(position(theta - step))) / (2 * step)
+    np.testing.assert_allclose(grad(position)(xp.asarray(theta)), [expected], rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "element, turn",  # A small tilt turns a refracted beam by yaw * (1 - n1 / n2), a plane not at all.
+    [(dx.Interface(n1=1.0, n2=1.5), 1.0 - 1.0 / 1.5), (dx.Plane(), 0.0)],
+    ids=["interface", "plane"],
+)
+def test_gradient_of_a_tilt_that_starts_at_zero(element, turn):
+    """A variable angle must count, even while it is zero and nothing is rotated yet."""
+    yaw = Parameter(0.0, name="yaw").variable()
+    system = dx.System(source=GaussianBeam.from_waist(w0=0.5 * mm, wavelength=1064 * nm))
+    system.add(element, frame=Frame(z=100 * mm, yaw=yaw))
+    simulation = system.build(record="all")  # keeps the plane in the compiled stages
+
+    def direction(theta):  # x component of the outgoing beam axis
+        return xp.sin(simulation.run(theta).final.frame.yaw)
+
+    theta = np.asarray(simulation._initial_values, dtype=float)
+    gradient = np.asarray(grad(direction)(xp.asarray(theta)), dtype=float)
+
+    np.testing.assert_allclose(np.abs(gradient), [turn], rtol=1e-8, atol=1e-12)
+
+
+@pytest.mark.parametrize("frame", [
+    Frame(z=100 * mm),
+    Frame(z=100 * mm, yaw=20 * deg),
+    Frame(z=100 * mm, yaw=20 * deg, pitch=-15 * deg, roll=40 * deg),
+], ids=["normal", "yaw", "posed"])
+def test_mirror_turns_polarization_as_for_a_ray(frame):
+    """In the mirrored frame a perfect mirror keeps the x and flips the y Jones component."""
+    jones = np.array([0.6, 0.8])
+    element = [(dx.Mirror(), frame)]
+
+    gaussian = _through(GaussianBeam.from_waist(w0=0.5 * mm, wavelength=1064 * nm, jones=jones), element).final
+    geometric = _through(dx.Ray(wavelength=1064 * nm, jones=jones), element).final
+
+    np.testing.assert_allclose(gaussian.jones, [0.6, -0.8], atol=1e-12)
+    np.testing.assert_allclose(gaussian.jones, geometric.jones, atol=1e-12)
+
+
+@pytest.mark.parametrize("element, unfolded", [
+    (dx.Mirror(R=400 * mm), dx.Mirror(R=-400 * mm)),
+    (dx.Interface(n1=1.0, n2=1.5, R=400 * mm), dx.Interface(n1=1.0, n2=1.5, R=-400 * mm)),
+], ids=["mirror", "interface"])
+def test_curved_surface_hit_from_behind(element, unfolded):
+    """A surface whose frame faces along the beam is seen from behind: its curvature changes sign."""
+    beam = GaussianBeam.from_waist(w0=0.5 * mm, wavelength=1064 * nm, centroid=[0.3 * mm, -0.2 * mm, 0.0, 0.0])
+    behind = [(element, Frame(z=100 * mm, yaw=180 * deg))]
+    front = [(unfolded, Frame(z=100 * mm))]
+
+    out = _through(beam, behind)[element].after
+    expected = _through(beam, front)[unfolded].after
+    geometric = _through(dx.Ray(x=0.3 * mm, y=-0.2 * mm, wavelength=1064 * nm), behind)[element].after
+
+    np.testing.assert_allclose(out.Q_inv, expected.Q_inv, rtol=1e-12, atol=1e-12)
+    # The two results are given in different frames, so compare the directions in space.
+    ray_direction = np.asarray(geometric.frame.rotation_matrix() @ geometric.direction, dtype=float)
+    beam_direction = np.asarray(out.frame.rotation_matrix(), dtype=float) @ [*out.centroid[2:].real, 1.0]
+    np.testing.assert_allclose(
+        beam_direction[:2] / beam_direction[2], ray_direction[:2] / ray_direction[2], rtol=1e-3, atol=1e-12
+    )

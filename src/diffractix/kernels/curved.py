@@ -13,7 +13,6 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from scipy.special import jv as _scipy_jv
 
 from diffractix.backend import current_backend, custom_vjp, require, tracing_errors, xp
 from diffractix.kernels.fresnel import _outgoing_sqrt, bare_fresnel_cartesian
@@ -123,6 +122,8 @@ def _bessel_j_stack(z: Any, order: int) -> Any:
         small_vals = xp.stack(series_list, axis=0)
         return xp.where(small[None, ...], small_vals, large_vals)
 
+    from scipy.special import jv as _scipy_jv  # SciPy is optional: import it where it is used.
+
     orders = np.arange(int(order) + 1, dtype=np.float64)
 
     def _primal(z_a: Any) -> Any:
@@ -153,6 +154,8 @@ def jacobi_anger_order(b: float, tol: float = 1e-12) -> int:
     b_abs = abs(float(b))
     if b_abs <= 1e-15:
         return 0
+    from scipy.special import jv as _scipy_jv
+
     order = max(1, int(np.ceil(b_abs)))
     # Bound the tail using explicit terms up to order + 80 (super-exponential decay).
     while True:

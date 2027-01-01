@@ -34,6 +34,11 @@ class BeamSplitter(OpticalElement):
     ``r_ba = -exp(-i * phase) * sqrt(R)``. For the default ``phase = pi / 2``,
     ``r_ab = r_ba = i * sqrt(R)`` (symmetric 50/50 beam splitter). For any
     ``R in [0, 1]`` and real ``phase``, ``S^H @ S = I`` (exact energy conservation).
+
+    Gaussian beams, moment beams and rays leave a reflecting port as from a flat mirror in the
+    splitter plane: the transverse x axis, and the y component of the Jones vector,
+    change sign. ``PlaneWave`` and ``Field`` states are only given the frame of
+    the port.
     """
 
     R: Node = 0.5

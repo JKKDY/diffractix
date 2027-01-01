@@ -141,7 +141,7 @@ def test_ray_bundle_array_residual_recovers_analytical_focus(use_jit):
     assert objective.value.shape == (3,)
     initial_magnitude = np.abs(positions / radius * (1 - length / np.sqrt(0.15**2 - positions**2)))
     scales = np.where(initial_magnitude == 0, 1, initial_magnitude)
-    expected = final.X[:, 0] / radius / scales
+    expected = np.asarray(final.X[:, 0]) / radius / scales  # approx cannot inspect a JAX scalar
     np.testing.assert_allclose(objective.value, expected, atol=1e-12)
     assert objective.cost == pytest.approx(np.sum(expected**2), abs=1e-14)
     assert solution.cost == pytest.approx(objective.cost, abs=1e-14)

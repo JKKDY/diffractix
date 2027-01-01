@@ -100,6 +100,11 @@ class OpticalElement(OpticalBase):
         """``'t'`` for refractive interface, ``'r'`` for reflective surface, else ``None``."""
         return None
 
+    @property
+    def diffraction_order_params(self) -> tuple[Any, int, bool] | None:
+        """``(period, order, reflective)`` for single-order grating elements, else ``None``."""
+        return None
+
     # ------------------------------------------------------------------
     # Automatic Node -> optics_program compilation hooks
     # ------------------------------------------------------------------

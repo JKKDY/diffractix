@@ -33,7 +33,10 @@ def _numerical_type(input_type):
 def _is_fixed_zero(handle: Any) -> bool:
     if not isinstance(handle, Node):
         return handle == 0
-    inner = handle.node if isinstance(handle, InputNode) else handle
+    # A frame made from another frame holds handles to its handles.
+    inner = handle
+    while isinstance(inner, InputNode):
+        inner = inner.node
     if isinstance(inner, Parameter):
         return (not inner.is_variable) and inner.value == 0
     if isinstance(inner, Literal):
@@ -47,25 +50,12 @@ def _rotation_matrix_xp(yaw, pitch, roll):
     cp, sp = xp.cos(pitch), xp.sin(pitch)
     cr, sr = xp.cos(roll), xp.sin(roll)
 
-    z = 0.0 * (cy + cp + cr)
-    o = z + 1.0
-
-    rx = xp.stack([
-        xp.stack([o, z, z]),
-        xp.stack([z, cp, -sp]),
-        xp.stack([z, sp, cp]),
+    # Written out: this runs at every posed element, and three matrices cost more than one.
+    return xp.stack([
+        xp.stack([cr * cy, cr * sy * sp - sr * cp, cr * sy * cp + sr * sp]),
+        xp.stack([sr * cy, sr * sy * sp + cr * cp, sr * sy * cp - cr * sp]),
+        xp.stack([-sy, cy * sp, cy * cp]),
     ])
-    ry = xp.stack([
-        xp.stack([cy, z, sy]),
-        xp.stack([z, o, z]),
-        xp.stack([-sy, z, cy]),
-    ])
-    rz = xp.stack([
-        xp.stack([cr, -sr, z]),
-        xp.stack([sr, cr, z]),
-        xp.stack([z, z, o]),
-    ])
-    return xp.dot(rz, xp.dot(ry, rx))
 
 
 def _rotation_matrix_symbolic(yaw, pitch, roll):
@@ -109,7 +99,9 @@ def _extract_euler_np(R):
     return yaw, pitch, roll
 
 
-def _make_numeric_frame(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0, roll=0.0, *, label=None) -> Frame:
+def _make_numeric_frame(
+    x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0, roll=0.0, *, label=None, upright=False
+) -> Frame:
     num_cls = _numerical_type(Frame)
     inst = object.__new__(num_cls)
     object.__setattr__(inst, "_constraints", ())
@@ -120,6 +112,7 @@ def _make_numeric_frame(x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0, roll=0.0, *, la
     object.__setattr__(inst, "yaw", yaw)
     object.__setattr__(inst, "pitch", pitch)
     object.__setattr__(inst, "roll", roll)
+    object.__setattr__(inst, "_upright", upright)
     return inst
 
 
@@ -141,6 +134,7 @@ class FrameSlots:
     yaw: int
     pitch: int
     roll: int
+    upright: bool = False
 
 
 @dataclass(eq=False, kw_only=True)
@@ -149,6 +143,9 @@ class Frame(OpticalBase):
 
     Rotation convention: ``R = Rz(roll) @ Ry(yaw) @ Rx(pitch)``.
     """
+
+    # True only on a compiled frame whose three angles are known at build time to be zero.
+    _upright: ClassVar[bool] = False
 
     _auto_label: ClassVar[bool] = False
 
@@ -175,6 +172,8 @@ class Frame(OpticalBase):
     def rotation_matrix(self):
         """Return the 3x3 rotation matrix ``R = Rz(roll) @ Ry(yaw) @ Rx(pitch)``."""
         if self._is_num:
+            if self._upright:  # A constant, so nothing is traced for it.
+                return np.eye(3)
             return _rotation_matrix_xp(1.0 * self.yaw, 1.0 * self.pitch, 1.0 * self.roll)
         return _rotation_matrix_symbolic(self.yaw, self.pitch, self.roll)
 
@@ -278,6 +277,7 @@ class Frame(OpticalBase):
             yaw=ctx.add_root(self.yaw),
             pitch=ctx.add_root(self.pitch),
             roll=ctx.add_root(self.roll),
+            upright=all(_is_fixed_zero(angle) for angle in (self.yaw, self.pitch, self.roll)),
         )
 
     def with_values(self, slots: FrameSlots, values) -> Frame:
@@ -290,6 +290,7 @@ class Frame(OpticalBase):
             pitch=values[slots.pitch],
             roll=values[slots.roll],
             label=self.label,
+            upright=slots.upright,
         )
 
     def numeric(self, bindings: dict[Any, Any] | None = None) -> Frame:

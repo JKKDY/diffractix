@@ -58,9 +58,9 @@ from diffractix import (
 ```python
 beam = GaussianBeam.from_waist(w0=0.5e-3, wavelength=1064e-9)
 # Or GaussianBeam(q=0.02j, wavelength=1064e-9, n=1.0).
-ray = Ray(x=1e-3, theta=0.01, n=1.0)
-bundle = RayBundle(x=np.array([-1e-3, 0.0, 1e-3]),
-                   theta=np.array([0.0, 0.0, 0.0]), n=1.0)
+ray = Ray.from_angle(x=1e-3, theta=0.01, n=1.0)
+bundle = RayBundle(X=np.array([[-1e-3, 0.0, 0.0], [0.0, 0.0, 0.0], [1e-3, 0.0, 0.0]]),
+                   d=np.tile([0.0, 0.0, 1.0], (3, 1)))  # positions and directions
 ```
 
 Gaussian `q` must be finite with a positive imaginary part. `w` is beam radius,
@@ -227,7 +227,7 @@ from diffractix import Plane, Ray, Solver, System, ThinLens
 lens = ThinLens(f=0.2, label="Focus")
 lens.f.variable(bounds=(0.05, 0.5))
 image = Plane(label="Image")
-system = System(source=Ray(x=0.01, theta=0.0))
+system = System(source=Ray.from_angle(x=0.01, wavelength=1064e-9))
 system.add(lens, z=0.1)
 system.add(image, z=0.2)
 simulation = system.build()
@@ -239,7 +239,7 @@ solver.target(value=sim[image].after.x, target=0.0, scale=0.01,
 solution = solver.solve(method="SLSQP", options={"ftol": 1e-10})
 if not solution.success or not solution.feasible:
     raise RuntimeError(solution.message)
-print("focal length [m]:", solution.value(lens.f))  # approximately 0.1
+print("focal length [m]:", solution.value(lens.f))  # approximately 0.1005
 print("image position [m]:", solution.run()[image].after.x)  # approximately 0
 ```
 
@@ -268,11 +268,13 @@ modified by optimization.
 ## Plotting and backends
 
 ```python
-fig, ax = solution.run().plot()
+from diffractix.plotting import plot_layout
+
+fig, ax = plot_layout(solution.run())
 # Optionally: import matplotlib.pyplot as plt; plt.show()
 ```
 
-`result.plot()` and `diffractix.plotting.plot(result)` return `(figure, axes)`;
+`plot_layout(result)` and `diffractix.plotting.plot(result)` return `(figure, axes)`;
 they do not show or save a figure. Plot z is in metres and transverse positions
 are in millimetres. Continuous sampling is provided for Spaces; other thick
 elements show boundary states rather than invented interior trajectories.

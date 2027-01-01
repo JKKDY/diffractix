@@ -44,7 +44,7 @@ as routine tests. Example/wheel release scripts remain separate checks.
 
 ## Plotting
 
-Use the public result.plot() and diffractix.plotting.plot(result) APIs with Agg.
+Use the public plot_layout(result) and diffractix.plotting.plot(result) APIs with Agg.
 Check actual data, user axes preservation, no implicit show/save and no mutation.
 Space intervals have continuous samples; GRIN/other thick elements preserve
 boundary states without invented interior propagation. Include empty paths and

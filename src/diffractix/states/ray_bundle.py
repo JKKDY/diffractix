@@ -20,6 +20,7 @@ from diffractix.elements.protocols import (
 )
 from diffractix.geometry import Asphere, Conic, Frame, PlaneSurface, Sphere, Surface, ZernikeSurface
 from diffractix.graph import InputNode, Node, Symbol
+from diffractix.kernels.abcd import diffraction_order_step
 from diffractix.kernels.fresnel import (
     _outgoing_sqrt,
     _safe_denom,
@@ -27,6 +28,7 @@ from diffractix.kernels.fresnel import (
     coated_stack_fresnel_with_diag,
 )
 from diffractix.kernels.rays import (
+    diffraction_order_deflect,
     intersect_asphere,
     intersect_conic,
     intersect_implicit_surface,
@@ -37,6 +39,7 @@ from diffractix.kernels.rays import (
 from diffractix.kernels.zernike import zernike_fit
 from diffractix.simulation.info import CompiledStage
 from diffractix.states.family import Family
+from diffractix.states.gaussian import _beam_frame
 from diffractix.states.protocols import Diagnostics, RayLike, RayState
 from diffractix.states.state import OpticalState
 from diffractix.system.symbols import WAVELENGTH
@@ -551,6 +554,8 @@ class RayFamily(Family):
             return True
         if element.interface_branch in ("t", "r"):
             return getattr(element, "surface", None) is not None
+        if element.diffraction_order_params is not None:
+            return True
         return isinstance(element, (PhaseGradient, FieldMask, JonesMask))
 
     def optimize(self, segment: IRSegment, ctx: Any) -> IRSegment:
@@ -820,6 +825,86 @@ class RayFamily(Family):
                 )
 
             return CompiledStage(execute=reflect_exec, label=node.label)
+
+        if el.diffraction_order_params is not None:
+            def diffract_exec(state: OpticalState, values: tuple[Any, ...]):
+                X, d, opl, power, jones, valid, is_single, n_val, wl, frame, label = _unpack_ray_state(state)
+                el_num = el.with_values(el_slots, values)
+                period, order, reflective = el_num.diffraction_order_params  # type: ignore[misc]
+                if wl is None and order != 0:
+                    raise ValueError(
+                        f"Element {type(el).__name__} requires Ray/RayBundle wavelength=."
+                    )
+                frame_in = node.frame_in.with_values(slots["frame_in"], values)
+                frame_out_nominal = node.frame_out.with_values(slots["frame_out"], values)
+
+                X_in, d_in, j_in = _transform_to_frame(X, d, jones, frame, frame_in)
+                t_hit, X_hit, hit_valid = intersect_plane(
+                    X_in, d_in, xp.array([0.0, 0.0, 0.0]), xp.array([0.0, 0.0, 1.0]), allow_backward=True
+                )
+                d_new, cone_valid = diffraction_order_deflect(
+                    d_in, n_val, wl, period, order, reflective
+                )
+
+                F = frame.rotation_matrix()
+                G = frame_in.rotation_matrix()
+                R_out_local, _, _ = diffraction_order_step(
+                    xp.dot(G.T, F),
+                    n_val,
+                    n_val,
+                    0.0 if wl is None else wl,
+                    period,
+                    order,
+                    reflective,
+                    require_propagating=False,
+                )
+                R_out_world = xp.dot(G, R_out_local)
+                frame_out = _beam_frame(
+                    frame_in.position(),
+                    (R_out_world[:, 0], R_out_world[:, 1], R_out_world[:, 2]),
+                    frame_out_nominal,
+                )
+
+                new_valid = valid & hit_valid & cone_valid
+                new_power = power * xp.where(hit_valid & cone_valid, 1.0, 0.0)
+                new_opl = opl + n_val * t_hit
+
+                X_out, d_out, _ = _transform_to_frame(X_hit, d_new, None, frame_in, frame_out)
+                if j_in is not None:
+                    e_i = _jones_to_e3(d_in, j_in)
+                    if reflective:
+                        d_m = xp.stack([d_in[..., 0], d_in[..., 1], -d_in[..., 2]], axis=-1)
+                        e_m = xp.stack([-e_i[..., 0], -e_i[..., 1], e_i[..., 2]], axis=-1)
+                    else:
+                        d_m = d_in
+                        e_m = e_i
+                    d_sum = d_m + d_new
+                    denom = 0.5 * _dot(d_sum, d_sum, keepdims=True)
+                    ok = denom > 1e-12
+                    denom_safe = xp.where(ok, denom, 1.0)
+                    e_rot = xp.where(
+                        ok,
+                        e_m - (_dot(e_m, d_new, keepdims=True) / denom_safe) * d_sum,
+                        -e_m,
+                    )
+                    e_3d_out = xp.where(cone_valid[..., None], e_rot, e_m)
+                    rel_out = frame_out.relative_to(frame_in)
+                    e_out = xp.dot(e_3d_out, rel_out.R)
+                    j_out = _normalize_jones_vec(e_out[..., :2])
+                else:
+                    j_out = None
+
+                diag_valid = bool(np.all(np.asarray(new_valid))) if not _is_traced(new_valid) else True
+                return (
+                    _pack_ray_state(
+                        X=X_out, d=d_out, opl=new_opl, power=new_power, jones=j_out,
+                        valid=new_valid, is_single=is_single, n=n_val, wavelength=wl,
+                        frame=frame_out, label=label,
+                    ),
+                    Diagnostics(method="ray.diffraction_order", valid=diag_valid),
+                )
+
+            return CompiledStage(execute=diffract_exec, label=node.label)
 
         if isinstance(el, PhaseGradient):
             def phase_grad_exec(state: OpticalState, values: tuple[Any, ...]):

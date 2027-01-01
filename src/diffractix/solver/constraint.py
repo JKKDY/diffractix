@@ -14,7 +14,10 @@ import numpy as np
 from .lp import solve_lp
 
 from diffractix.graph import (
+    ASTCycleError,
+    BinaryOp,
     Comparison,
+    InputNode,
     Literal,
     Node,
     Parameter,
@@ -22,9 +25,12 @@ from diffractix.graph import (
     Relation,
     Symbol,
     SymbolicControlFlowError,
+    UnaryOp,
+    UnresolvedInputError,
+    UnsupportedNodeError,
     precompile,
-    walk_ast,
 )
+from diffractix.graph.graph_utils import describe_node
 
 from diffractix.graph.ops import Op
 from diffractix.graph.program import Input, Register, Constant, UnaryInstruction
@@ -109,7 +115,7 @@ class Constraint:
     lower_bound: float = -np.inf
     upper_bound: float = np.inf
     label: str | None = None
-    _repr: str = field(init=False, repr=False, compare=False)
+    _repr: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.quantity, Node) and not callable(self.quantity):
@@ -121,8 +127,6 @@ class Constraint:
 
         if self.lower_bound > self.upper_bound:
             raise ValueError("lower_bound must be <= upper_bound.")
-
-        object.__setattr__(self, "_repr", self._make_repr())
 
     def _make_repr(self) -> str:
         if self.label is not None:
@@ -151,6 +155,8 @@ class Constraint:
                 return expr
 
     def __str__(self):
+        if self._repr is None:
+            object.__setattr__(self, "_repr", self._make_repr())
         return self._repr
 
 
@@ -160,49 +166,60 @@ class ConstraintDescriptor:
     lower_bound: float
     upper_bound: float
     label: str | None
-    description: str
+    _description: str | Constraint = field(compare=False, repr=False)
+
+    @property
+    def description(self) -> str:
+        if isinstance(self._description, Constraint):
+            object.__setattr__(self, "_description", str(self._description))
+        return self._description
+
+    def _with_bounds(self, lower_bound: float, upper_bound: float) -> ConstraintDescriptor:
+        return ConstraintDescriptor(
+            self.position, lower_bound, upper_bound, self.label, self._description
+        )
 
 
 
-def _from_comparison(comparison) -> Constraint:
+def _from_comparison(comparison, label: str | None = None) -> Constraint:
     lhs, rhs, rel = comparison.left, comparison.right, comparison.relation
 
     if isinstance(rhs, Literal) and np.ndim(rhs.value) == 0:
         if rel is Relation.LT:
-            return Constraint(lhs, upper_bound=math.nextafter(rhs.value, -math.inf))
+            return Constraint(lhs, upper_bound=math.nextafter(rhs.value, -math.inf), label=label)
         if rel is Relation.LE:
-            return Constraint(lhs, upper_bound=rhs.value)
+            return Constraint(lhs, upper_bound=rhs.value, label=label)
         if rel is Relation.GT:
-            return Constraint(lhs, lower_bound=math.nextafter(rhs.value, math.inf))
+            return Constraint(lhs, lower_bound=math.nextafter(rhs.value, math.inf), label=label)
         if rel is Relation.GE:
-            return Constraint(lhs, lower_bound=rhs.value)
+            return Constraint(lhs, lower_bound=rhs.value, label=label)
         if rel is Relation.EQ:
-            return Constraint(lhs, rhs.value, rhs.value)
+            return Constraint(lhs, rhs.value, rhs.value, label=label)
 
     if isinstance(lhs, Literal) and np.ndim(lhs.value) == 0:
         if rel is Relation.LT:
-            return Constraint(rhs, lower_bound=math.nextafter(lhs.value, math.inf))
+            return Constraint(rhs, lower_bound=math.nextafter(lhs.value, math.inf), label=label)
         if rel is Relation.LE:
-            return Constraint(rhs, lower_bound=lhs.value)
+            return Constraint(rhs, lower_bound=lhs.value, label=label)
         if rel is Relation.GT:
-            return Constraint(rhs, upper_bound=math.nextafter(lhs.value, -math.inf))
+            return Constraint(rhs, upper_bound=math.nextafter(lhs.value, -math.inf), label=label)
         if rel is Relation.GE:
-            return Constraint(rhs, upper_bound=lhs.value)
+            return Constraint(rhs, upper_bound=lhs.value, label=label)
         if rel is Relation.EQ:
-            return Constraint(rhs, lhs.value, lhs.value)
+            return Constraint(rhs, lhs.value, lhs.value, label=label)
 
     residual = lhs - rhs
 
     if rel is Relation.LT:
-        return Constraint(residual, upper_bound=math.nextafter(0.0, -math.inf))
+        return Constraint(residual, upper_bound=math.nextafter(0.0, -math.inf), label=label)
     if rel is Relation.LE:
-        return Constraint(residual, upper_bound=0.0)
+        return Constraint(residual, upper_bound=0.0, label=label)
     if rel is Relation.GT:
-        return Constraint(residual, lower_bound=math.nextafter(0.0, math.inf))
+        return Constraint(residual, lower_bound=math.nextafter(0.0, math.inf), label=label)
     if rel is Relation.GE:
-        return Constraint(residual, lower_bound=0.0)
+        return Constraint(residual, lower_bound=0.0, label=label)
     if rel is Relation.EQ:
-        return Constraint(residual, 0.0, 0.0)
+        return Constraint(residual, 0.0, 0.0, label=label)
 
     raise ValueError(f"Unsupported relation {rel!r}.")
 
@@ -238,7 +255,83 @@ def label_constraints(constraints, label):
         return tuple(constraints)
     if len(constraints) != 1 or isinstance(constraints[0], Constraint):
         raise ValueError("label requires a single comparison.")
-    return (replace(normalize_to_constraint(constraints[0]), label=label),)
+    entry = constraints[0]
+    if isinstance(entry, Comparison):
+        return (_from_comparison(entry, label=label),)
+    return (replace(normalize_to_constraint(entry), label=label),)
+
+
+def _expression_has_inputs(expression: Node, bindings, position: int, memo: dict[int, bool], result_symbol_key) -> bool:
+    """Return whether expression reaches variable Parameters or ResultSymbolKeys, validating Symbols."""
+    expr_id = id(expression)
+    if expr_id in memo:
+        return memo[expr_id]
+
+    active: set[int] = set()
+    stack: list[Node | None] = [expression]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            node = stack.pop()
+            node_id = id(node)
+            active.remove(node_id)
+            if isinstance(node, BinaryOp):
+                memo[node_id] = memo[id(node.left)] or memo[id(node.right)]
+            elif isinstance(node, UnaryOp):
+                memo[node_id] = memo[id(node.operand)]
+            elif isinstance(node, InputNode):
+                memo[node_id] = memo[id(node.node)]
+            else:
+                memo[node_id] = memo[id(bindings[node.key])]
+            continue
+
+        node_id = id(node)
+        if node_id in active:
+            raise ASTCycleError(f"Cycle detected at {describe_node(node)}.")
+        if node_id in memo:
+            continue
+
+        if isinstance(node, BinaryOp):
+            active.add(node_id)
+            stack.append(node)
+            stack.append(None)
+            stack.append(node.right)
+            stack.append(node.left)
+        elif isinstance(node, Literal):
+            memo[node_id] = False
+        elif isinstance(node, Parameter):
+            memo[node_id] = node.is_variable
+        elif isinstance(node, InputNode):
+            if node.node is None:
+                raise UnresolvedInputError("Encountered an empty InputNode.")
+            active.add(node_id)
+            stack.append(node)
+            stack.append(None)
+            stack.append(node.node)
+        elif isinstance(node, UnaryOp):
+            active.add(node_id)
+            stack.append(node)
+            stack.append(None)
+            stack.append(node.operand)
+        elif isinstance(node, Symbol):
+            key = node.key
+            if key in bindings:
+                value = bindings[key]
+                if isinstance(value, Node):
+                    active.add(node_id)
+                    stack.append(node)
+                    stack.append(None)
+                    stack.append(value)
+                else:
+                    memo[node_id] = False
+            else:
+                if not isinstance(key, result_symbol_key):
+                    raise ValueError(f"Constraint {position} has an unresolved Symbol binding: {key!r}.")
+                memo[node_id] = True
+        else:
+            raise UnsupportedNodeError(f"Unsupported AST node type: {type(node).__name__}")
+
+    return memo[expr_id]
 
 
 def prepare_constraints(constraints, *, tracer, bindings):
@@ -248,6 +341,7 @@ def prepare_constraints(constraints, *, tracer, bindings):
     roots = []
     descriptors = []
     callables = []
+    analysis_memo: dict[int, bool] = {}
     for position, requirement in enumerate(constraints):
         constraint = normalize_to_constraint(requirement)
         expression = constraint.quantity
@@ -264,14 +358,7 @@ def prepare_constraints(constraints, *, tracer, bindings):
             if not isinstance(expression, Node):
                 expression = Node._make_literal(expression)
 
-        has_inputs = False
-        for node in walk_ast((expression,), bindings):
-            if isinstance(node, Symbol) and node.key not in bindings:
-                if not isinstance(node.key, ResultSymbolKey):
-                    raise ValueError(f"Constraint {position} has an unresolved Symbol binding: {node.key!r}.")
-                has_inputs = True
-            if isinstance(node, Parameter) and node.is_variable:
-                has_inputs = True
+        has_inputs = _expression_has_inputs(expression, bindings, position, analysis_memo, ResultSymbolKey)
 
         if not has_inputs:
             value = np.asarray(expression.evaluate(bindings=bindings))
@@ -285,7 +372,14 @@ def prepare_constraints(constraints, *, tracer, bindings):
             continue
 
         roots.append(expression)
-        descriptors.append(ConstraintDescriptor(position, constraint.lower_bound, constraint.upper_bound, constraint.label, str(constraint)))
+        desc = (
+            constraint.label
+            if constraint.label is not None
+            else (constraint if isinstance(constraint.quantity, Node) else str(constraint))
+        )
+        descriptors.append(
+            ConstraintDescriptor(position, constraint.lower_bound, constraint.upper_bound, constraint.label, desc)
+        )
 
     return precompile(roots, bindings), tuple(descriptors), tuple(callables)
 
@@ -446,7 +540,7 @@ def _reduce_duplicate_outputs(program, output_indices, descriptors):
                 continue
             raise ValueError(f"Conflicting bounds on duplicate constraints {previous.position} and {descriptor.position}.")
         if lower != previous.lower_bound or upper != previous.upper_bound:
-            retained[index] = replace(previous, lower_bound=lower, upper_bound=upper)
+            retained[index] = previous._with_bounds(lower, upper)
     return tuple(retained_indices), tuple(retained)
 
 
@@ -520,7 +614,7 @@ def _remove_implied_bounds(descriptor, lower_implied, upper_implied):
     upper = np.inf if upper_implied else descriptor.upper_bound
     if lower == descriptor.lower_bound and upper == descriptor.upper_bound:
         return descriptor
-    return replace(descriptor, lower_bound=lower, upper_bound=upper)
+    return descriptor._with_bounds(lower, upper)
 
 
 def _reduce_box_constraints(forms, output_indices, descriptors, parameter_lower, parameter_upper):
@@ -717,12 +811,12 @@ def _reduce_affine_constraints(output_forms, output_indices, descriptors, parame
             continue
         lower = -np.inf if implied(index, "lower") else descriptor.lower_bound
         if lower != descriptor.lower_bound:
-            retained[index] = replace(descriptor, lower_bound=lower)
+            retained[index] = descriptor._with_bounds(lower, descriptor.upper_bound)
         upper = np.inf if implied(index, "upper") else descriptor.upper_bound
         if lower == -np.inf and upper == np.inf:
             retained[index] = None
         elif lower != descriptor.lower_bound or upper != descriptor.upper_bound:
-            retained[index] = replace(descriptor, lower_bound=lower, upper_bound=upper)
+            retained[index] = descriptor._with_bounds(lower, upper)
 
     pairs = [(index, descriptor) for index, descriptor in zip(output_indices, retained) if descriptor is not None]
     return tuple(index for index, _ in pairs), tuple(descriptor for _, descriptor in pairs)

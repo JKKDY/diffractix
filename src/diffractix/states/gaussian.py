@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from numbers import Real
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, NamedTuple, Self
 
 import numpy as np
 
@@ -14,12 +14,14 @@ from diffractix.compiler.ir import AtomicNode, EnterNode, IRNode, IRSegment
 from diffractix.elements.element import OpticalElement
 from diffractix.elements.protocols import FieldMask, JonesMask, Paraxial4x4, is_identity_element
 from diffractix.geometry import Frame, Symmetry
+from diffractix.geometry.frame import _extract_euler_xp, _make_numeric_frame
 from diffractix.graph import Node
 from diffractix.kernels.abcd import (
     abcd_curved_mirror,
     abcd_free_space,
     abcd_oblique_interface,
     abcd_step,
+    diffraction_order_step,
     gaussian_field_2d,
     incidence_geometry as _incidence_geometry,
     inv_2x2,
@@ -203,6 +205,11 @@ class GaussianBeam(Beam):
     coordinates ``[x, y, theta_x, theta_y]``, complex on-axis ``amplitude``,
     branch-cut-free accumulated propagation ``log_a``, optical path length ``opl``,
     and optional 2-vector ``jones`` polarization.
+
+    ``centroid``, ``Q_inv`` and ``jones`` are given in the axes of ``frame``. After
+    propagation, ``frame`` is the frame of the beam: its z axis follows the reference
+    axis of the beam, which refraction and reflection turn, and its position and
+    transverse axes are those of the last element.
     """
 
     Q_inv: Any
@@ -838,7 +845,146 @@ def _is_fusable_abcd(node: IRNode) -> bool:
         return False
     if el.interface_branch is not None:
         return bool(getattr(el, "surface", None) is not None and el.surface.is_paraxial_exact)
+    if el.diffraction_order_params is not None:
+        return True
     return el.is_propagation or isinstance(el, Paraxial4x4)
+
+
+class _Width(NamedTuple):
+    """How a family keeps the width of its beam. The geometry below serves every such family."""
+
+    step: Any  # ``abcd_step``: (width, u, log_a, M, s) -> (width, u, log_a, d_log_a)
+    turn: Any  # (width, R): the width in transverse axes turned by the 2x2 matrix ``R``
+    mirror: Any  # (width, s2, s4): the width with the axes mirrored where the signs are -1
+
+
+_Q_INV = _Width(
+    step=abcd_step,
+    turn=lambda Q_inv, R: xp.dot(R, xp.dot(Q_inv, R.T)),
+    mirror=lambda Q_inv, s2, s4: _mirrored(Q_inv, s2),
+)
+
+
+# The frame of a Gaussian beam is the frame of the beam itself: its z axis is the
+# reference axis of the beam, which only refraction and reflection turn. At each
+# element the frame takes the position and transverse axes of the element, and the
+# centroid and ``Q_inv`` are expressed in it.
+
+
+def _tilt(v: Any, a: Any, b: Any) -> Any:
+    """Turn ``v``, normal to the unit vector ``a``, by the smallest rotation from ``a`` to ``b``."""
+    return v - (xp.dot(v, b) / (1.0 + xp.dot(a, b))) * (a + b)
+
+
+def _beam_frame(origin: Any, axes: tuple[Any, Any, Any], nominal: Frame) -> Frame:
+    """Numeric frame of the beam with position ``origin`` and axes ``(x, y, z)``.
+
+    The frame keeps the exact rotation matrix for the next step. Its angles come from
+    that matrix, in the Euler representation closest to the angles of ``nominal``, so
+    a frame with the orientation of ``nominal`` reads like it.
+    """
+    R = xp.stack(axes, axis=1)
+    given = (nominal.yaw, nominal.pitch, nominal.roll)
+    yaw, pitch, roll = _extract_euler_xp(R)
+
+    def near(found: tuple[Any, Any, Any]) -> Any:
+        # Whole turns are dropped through arctan2, which keeps the derivative of ``found``.
+        return xp.stack([g + xp.arctan2(xp.sin(f - g), xp.cos(f - g)) for f, g in zip(found, given)])
+
+    one = near((yaw, pitch, roll))
+    other = near((np.pi - yaw, pitch + np.pi, roll + np.pi))  # the same orientation
+    nominal_angles = xp.stack([1.0 * g for g in given])
+    closer = xp.sum(xp.abs(one - nominal_angles)) <= xp.sum(xp.abs(other - nominal_angles))
+    angles = xp.where(closer, one, other)
+    frame = _make_numeric_frame(
+        x=origin[0], y=origin[1], z=origin[2],
+        yaw=angles[0], pitch=angles[1], roll=angles[2], label=nominal.label,
+    )
+    object.__setattr__(frame, "rotation_matrix", lambda: R)
+    return frame
+
+
+def _arrive(
+    Q_inv: Any,
+    u: Any,
+    log_a: Any,
+    jones: Any | None,
+    frame: Frame,
+    target: Frame,
+    *,
+    keep_axes: bool,
+    advance: bool,
+    width: _Width = _Q_INV,
+) -> tuple[Any, Any, Any, Any, Any | None, Frame, Any, Any]:
+    """Take the beam to the plane of the ``target`` frame and express it there.
+
+    Parameters
+    ----------
+    keep_axes : bool
+        Keep the transverse axes of the beam (mirrors) instead of taking those of ``target``.
+
+    Returns
+    -------
+    Q_inv, u, log_a, d_log_a, jones, beam, distance, side, target_axes, G
+        The state in the ``beam`` frame and the ``distance`` propagated along the beam
+        axis. ``side`` is -1 if the beam reaches ``target`` from behind.
+        ``target_axes`` (3x2) are the x and y axes of ``target`` turned normal to the
+        beam, with x mirrored in that case, and ``G`` is its rotation matrix.
+    """
+    if not keep_axes and frame._upright and target._upright:
+        # Neither is rotated (most benches): the general path below reduces to this.
+        if advance:
+            distance = target.z - frame.z
+            Q_inv, u, log_a, d_log_a = width.step(Q_inv, u, log_a, abcd_free_space(distance))
+        else:  # The gap before an unrotated element is a Space of its own.
+            distance, d_log_a = 0.0, 0.0
+        shift = xp.stack([frame.x - target.x, frame.y - target.y])
+        u = xp.concatenate([u[:2] + shift, u[2:]])
+        G = np.eye(3)
+        return Q_inv, u, log_a, d_log_a, jones, target, distance, 1.0, G[:, :2], G
+
+    F = frame.rotation_matrix()
+    G = target.rotation_matrix()
+    o_beam = frame.position()
+    o_target = target.position()
+    axis = F[:, 2]
+    side = xp.where(xp.dot(axis, G[:, 2]) >= 0.0, 1.0, -1.0)
+    normal = side * G[:, 2]
+
+    # A soft aperture makes the centroid complex; geometry uses its real part.
+    point = o_beam + xp.real(u[0]) * F[:, 0] + xp.real(u[1]) * F[:, 1]
+    cos_axis = xp.dot(axis, normal)
+    require(xp.all(cos_axis > 1e-12), "A Gaussian beam runs parallel to the plane of an element.")
+    distance = xp.dot(o_target - point, normal) / cos_axis
+    Q_inv, u, log_a, d_log_a = width.step(Q_inv, u, log_a, abcd_free_space(distance))
+    origin = o_target + xp.dot(point + distance * axis - o_target, axis) * axis
+
+    target_axes = xp.stack([_tilt(side * G[:, 0], normal, axis), _tilt(G[:, 1], normal, axis)], axis=1)
+    if keep_axes:
+        x_axis, y_axis = F[:, 0], F[:, 1]
+    else:
+        x_axis, y_axis = target_axes[:, 0], target_axes[:, 1]
+    new_axes = xp.stack([x_axis, y_axis])
+    turn = xp.dot(new_axes, F[:, :2])  # 2x2 rotation from the old axes to the new
+    shift = xp.dot(new_axes, o_beam - o_target)
+    Q_inv = width.turn(Q_inv, turn)
+    u = xp.concatenate([xp.dot(turn, u[:2]) + shift, xp.dot(turn, u[2:])])
+    if jones is not None:
+        jones = xp.dot(turn, jones)
+
+    beam = _beam_frame(origin, (x_axis, y_axis, axis), target)
+    return Q_inv, u, log_a, d_log_a, jones, beam, distance, side, target_axes, G
+
+
+def _mirrored(M: Any, signs: Any) -> Any:
+    """``S @ M @ S`` for the diagonal matrix ``S`` of ``signs``."""
+    return signs[:, None] * M * signs[None, :]
+
+
+def _flip_x(side: Any) -> tuple[Any, Any]:
+    """Signs of ``(x, y)`` and of the central ray that mirror the x axis where ``side`` is -1."""
+    o = 0.0 * side + 1.0
+    return xp.stack([side, o]), xp.stack([side, o, side, o])
 
 
 def _apply_atomic_raw(
@@ -854,77 +1000,151 @@ def _apply_atomic_raw(
     node: AtomicNode,
     node_slots: dict[str, Any],
     values: Any,
+    width: _Width = _Q_INV,
 ) -> tuple[Any, Any, Any, Any, Any, Any | None, Any, Frame]:
-    """Execute one elementary Gaussian ABCD/Jones/Filter step on raw numeric arrays."""
+    """Execute one elementary Gaussian ABCD/Jones/Filter step on raw numeric arrays.
+
+    ``Q_inv`` is the width of the beam in the form that ``width`` handles.
+    """
     el = node.element
     el_num = el.with_values(node_slots["element"], values)
     frame_out = node.frame_out.with_values(node_slots["frame_out"], values)
     n_out = values[node_slots["n_out"]]
 
-    if is_identity_element(el):
-        return Q_inv, u, log_a, amplitude, opl, jones, n_out, frame_out
+    # A propagation ends at its exit plane; every other element acts at its own frame.
+    target = frame_out if el.is_propagation else node.frame_in.with_values(node_slots["frame_in"], values)
+    mirror = el.interface_branch == "r" or el.diffraction_order_params is not None
+    Q_inv, u, log_a, d_log_a, jones, beam, distance, side, target_axes, G = _arrive(
+        Q_inv, u, log_a, jones, frame_cur, target, keep_axes=mirror, advance=el.is_propagation, width=width
+    )
+    amplitude = amplitude * xp.exp(d_log_a)
+    opl = opl + n_cur * distance
 
-    if el.is_propagation:
-        d = el_num.element_length
-        M = abcd_free_space(d)
-        Q_inv_1, u_1, log_a_1, d_log_a = abcd_step(Q_inv, u, log_a, M)
+    if el.is_propagation or is_identity_element(el):
+        return Q_inv, u, log_a, amplitude, opl, jones, n_out, beam
+
+    if el.diffraction_order_params is not None:
+        period, order, reflective = el_num.diffraction_order_params  # type: ignore[misc]
+        n_in = values[node_slots["n_in"]]
+        F = beam.rotation_matrix()
+        x_axis, y_axis, axis = F[:, 0], F[:, 1], F[:, 2]
+        origin = beam.position()
+        o_target = target.position()
+        hit = origin + xp.real(u[0]) * x_axis + xp.real(u[1]) * y_axis
+
+        R_out_local, M, _ = diffraction_order_step(
+            xp.dot(G.T, F),
+            n_in,
+            n_out,
+            wavelength,
+            period,
+            order,
+            reflective,
+        )
+        if reflective:
+            flip_2, flip_4 = _flip_x(-1.0)
+            Q_inv = width.mirror(Q_inv, flip_2, flip_4)
+            u = u * flip_4
+            if jones is not None:
+                jones = -(jones * flip_2)
+
+        Q_inv_1, u_1, log_a_1, d_log_a = width.step(Q_inv, u, log_a, M)
         amp_1 = amplitude * xp.exp(d_log_a)
-        opl_1 = opl + n_cur * d
-        return Q_inv_1, u_1, log_a_1, amp_1, opl_1, jones, n_out, frame_out
+        R_out_world = xp.dot(G, R_out_local)
+        d_out_w = R_out_world[:, 2]
+        origin_out = o_target + xp.dot(hit - o_target, d_out_w) * d_out_w
+        axes = (R_out_world[:, 0], R_out_world[:, 1], d_out_w)
+        exit_frame = _beam_frame(origin_out, axes, frame_out)
+        return Q_inv_1, u_1, log_a_1, amp_1, opl, jones, n_out, exit_frame
 
-    if el.interface_branch == "t":
+    s2, s4 = _flip_x(side)
+
+    if el.interface_branch in ("t", "r"):
         surface = el_num.surface
-        n1 = values[node_slots["n_in"]]
-        n2 = n_out
-        C_surf = surface.curvature()
-        frame_in = node.frame_in.with_values(node_slots["frame_in"], values)
-        rel = frame_in.relative_to(frame_cur)
-        cos_i, sin2_i, cos_phi, sin_phi = _incidence_geometry(rel)
+        F = beam.rotation_matrix()
+        normal = side * G[:, 2]
+        # Surface curvature in the transverse axes of the beam. Seen from behind, it changes sign.
+        turn = xp.dot(F[:, :2].T, target_axes)
+        C_surf = side * xp.dot(turn, xp.dot(_mirrored(surface.curvature(), s2), turn.T))
+
+        cos_i, sin2_i, cos_phi, sin_phi = _incidence_geometry(target.relative_to(beam))
         C_ts = _rotate_2x2(C_surf, cos_phi, -sin_phi)
-        M_ts = abcd_oblique_interface(n1, n2, C_ts, cos_theta_i=cos_i, sin2_theta_i=sin2_i)
+
+        if el.interface_branch == "t":
+            n1 = values[node_slots["n_in"]]
+            n2 = n_out
+            M_ts = abcd_oblique_interface(n1, n2, C_ts, cos_theta_i=cos_i, sin2_theta_i=sin2_i)
+        else:
+            M_ts = abcd_curved_mirror(C_ts, cos_theta_i=cos_i)
         M = _rotate_4x4(M_ts, cos_phi, sin_phi)
-        Q_inv_1, u_1, log_a_1, d_log_a = abcd_step(Q_inv, u, log_a, M)
+        Q_inv_1, u_1, log_a_1, d_log_a = width.step(Q_inv, u, log_a, M)
         amp_1 = amplitude * xp.exp(d_log_a)
-        return Q_inv_1, u_1, log_a_1, amp_1, opl, jones, n_out, frame_out
 
-    if el.interface_branch == "r":
-        surface = el_num.surface
-        refl = el_num.reflectivity
-        C_surf = surface.curvature()
-        frame_in = node.frame_in.with_values(node_slots["frame_in"], values)
-        rel = frame_in.relative_to(frame_cur)
-        cos_i, _, cos_phi, sin_phi = _incidence_geometry(rel)
-        C_ts = _rotate_2x2(C_surf, cos_phi, -sin_phi)
-        M_ts = abcd_curved_mirror(C_ts, cos_theta_i=cos_i)
-        M = _rotate_4x4(M_ts, cos_phi, sin_phi)
-        Q_inv_1, u_1, log_a_1, d_log_a = abcd_step(Q_inv, u, log_a, M)
-        refl_pos = refl > 0.0
-        sqrt_refl = xp.where(refl_pos, xp.sqrt(xp.where(refl_pos, refl, 1.0)), 0.0)
-        amp_1 = amplitude * sqrt_refl * xp.exp(d_log_a)
-        return Q_inv_1, u_1, log_a_1, amp_1, opl, jones, n_out, frame_out
+        x_axis, y_axis, axis = F[:, 0], F[:, 1], F[:, 2]
+        origin = beam.position()
+        o_target = target.position()
+        if el.interface_branch == "t" and beam._upright:  # Met head on: axis and origin stay.
+            return Q_inv_1, u_1, log_a_1, amp_1, opl, jones, n_out, beam
+        if el.interface_branch == "t":
+            # Snell's law turns the axis; the new origin stays on the line through the vertex.
+            ratio = n1 / n2
+            cos_t = xp.sqrt(1.0 - ratio * ratio * sin2_i)
+            new_axis = ratio * axis + (cos_t - ratio * cos_i) * normal
+            hit = origin + xp.real(u[0]) * x_axis + xp.real(u[1]) * y_axis
+            origin = o_target + xp.dot(hit - o_target, new_axis) * new_axis
+            axes = (_tilt(x_axis, axis, new_axis), _tilt(y_axis, axis, new_axis), new_axis)
+        else:
+            refl = el_num.reflectivity
+            refl_pos = refl > 0.0
+            amp_1 = amp_1 * xp.where(refl_pos, xp.sqrt(xp.where(refl_pos, refl, 1.0)), 0.0)
+
+            def reflected(v: Any) -> Any:
+                return v - 2.0 * xp.dot(v, normal) * normal
+
+            origin = o_target + reflected(origin - o_target)
+            # The reflected frame stays right-handed, so its x axis is mirrored.
+            axes = (-reflected(x_axis), reflected(y_axis), reflected(axis))
+            flip_2, flip_4 = _flip_x(-1.0)
+            Q_inv_1 = width.mirror(Q_inv_1, flip_2, flip_4)
+            u_1 = u_1 * flip_4
+            if jones is not None:  # E -> -E + 2 (n . E) n, in the mirrored axes: (jx, -jy).
+                jones = -(jones * flip_2)
+        exit_frame = _beam_frame(origin, axes, frame_out)
+        return Q_inv_1, u_1, log_a_1, amp_1, opl, jones, n_out, exit_frame
 
     if isinstance(el, JonesMask):
-        J = el_num.jones(0.0, 0.0, wavelength)
+        J = _mirrored(el_num.jones(0.0, 0.0, wavelength), s2)
         j_in = xp.array([1.0 + 0.0j, 0.0 + 0.0j]) if jones is None else jones
         jones_1 = xp.dot(J, j_in)
-        return Q_inv, u, log_a, amplitude, opl, jones_1, n_out, frame_out
+        return Q_inv, u, log_a, amplitude, opl, jones_1, n_out, beam
 
     if isinstance(el, FieldMask) and Symmetry.UNIFORM in el.symmetries:
         mask_val = el_num.mask(0.0, 0.0, wavelength)
         m_arr = mask_val if hasattr(mask_val, "shape") else xp.asarray(mask_val)
         if m_arr.ndim == 2 and m_arr.shape == (2, 2):
             j_in = xp.array([1.0 + 0.0j, 0.0 + 0.0j]) if jones is None else jones
-            jones_1 = xp.dot(m_arr, j_in)
-            return Q_inv, u, log_a, amplitude, opl, jones_1, n_out, frame_out
+            jones_1 = xp.dot(_mirrored(m_arr, s2), j_in)
+            return Q_inv, u, log_a, amplitude, opl, jones_1, n_out, beam
         amp_1 = amplitude * mask_val
-        return Q_inv, u, log_a, amp_1, opl, jones, n_out, frame_out
+        return Q_inv, u, log_a, amp_1, opl, jones, n_out, beam
 
     if isinstance(el, Paraxial4x4):
-        M, s = el_num.paraxial_4x4(n_cur, wavelength)
-        Q_inv_1, u_1, log_a_1, d_log_a = abcd_step(Q_inv, u, log_a, M, s)
+        M, offset = el_num.paraxial_4x4(n_cur, wavelength)
+        M = _mirrored(M, s4)
+        Q_inv_1, u_1, log_a_1, d_log_a = width.step(Q_inv, u, log_a, M, offset * s4)
         amp_1 = amplitude * xp.exp(d_log_a)
-        opl_1 = opl + n_out * el_num.element_length
-        return Q_inv_1, u_1, log_a_1, amp_1, opl_1, jones, n_out, frame_out
+        length = el_num.element_length
+        opl_1 = opl + n_out * length
+        if beam._upright and frame_out._upright:
+            exit_frame = _make_numeric_frame(
+                x=beam.x, y=beam.y, z=beam.z + length, label=frame_out.label, upright=True
+            )
+        else:
+            F = beam.rotation_matrix()
+            exit_frame = _beam_frame(
+                beam.position() + length * F[:, 2], (F[:, 0], F[:, 1], F[:, 2]), frame_out
+            )
+        return Q_inv_1, u_1, log_a_1, amp_1, opl_1, jones, n_out, exit_frame
 
     raise TypeError(f"GaussianFamily cannot lower element {type(el).__name__}.")
 
@@ -958,6 +1178,8 @@ class GaussianFamily(Family):
         """Support probes, spaces, paraxial interfaces/mirrors, uniform Jones/masks, and Paraxial4x4."""
         if element.interface_branch is not None:
             return bool(getattr(element, "surface", None) is not None and element.surface.is_paraxial_exact)
+        if element.diffraction_order_params is not None:
+            return True
         if is_identity_element(element) or element.is_propagation:
             return True
         if isinstance(element, JonesMask):

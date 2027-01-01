@@ -967,6 +967,156 @@ def test_modal_beam_hg_and_lg_cavities_with_lens_aperture_and_ad():
         np.testing.assert_allclose(g_ad, g_fd, rtol=1e-5, atol=1e-10)
 
 
+def test_gaussian_cavity_splitter_port_mirroring_and_polarization():
+    """Cyclic cavities mirror reflected GaussianBeam Q_inv, centroid, and Jones polarization identically to acyclic splitters."""
+    wl = 1064 * nm
+    k = 2.0 * np.pi / wl
+
+    def _acyclic_reflected(beam: GaussianBeam, *, angle: float, d_in: float, d_out: float):
+        s_ac = dx.System()
+        src = s_ac.add_source(beam)
+        bs = dx.BeamSplitter(R=0.85, angle=angle)
+        det = dx.Plane(label="det")
+        s_ac.connect(src, bs.in_a, d=d_in)
+        s_ac.connect(bs.reflected, det, d=d_out)
+        return s_ac.build(record=[det]).run()[det].after
+
+    # 1. 4-mirror square ring cavity (4f-matched, M_rt = +I) with polarized, rotated-astigmatic,
+    #    decentered and tilted GaussianBeam + AD gradient w.r.t. input coupler reflectivity.
+    f4 = 20 * mm
+    rot = 30 * deg
+    c_r, s_r = np.cos(rot), np.sin(rot)
+    R_rot = np.array([[c_r, -s_r], [s_r, c_r]])
+    g_base = GaussianBeam.from_waist(w0=(0.4 * mm, 0.9 * mm), wavelength=wl)
+    Q_rot = R_rot @ np.asarray(g_base.Q_inv) @ R_rot.T
+    beam4 = GaussianBeam(
+        Q_inv=Q_rot,
+        centroid=[0.3 * mm, -0.2 * mm, 2e-3, -1e-3],
+        wavelength=wl,
+        jones=[0.6, 0.8],
+    )
+    expected_r4 = _acyclic_reflected(beam4, angle=-45 * deg, d_in=10 * mm, d_out=15 * mm)
+
+    R_var = Parameter(0.85, name="R_ic").variable(bounds=(0.1, 0.99))
+    ic4 = dx.BeamSplitter(R=R_var, angle=-45 * deg, label="IC4")
+    m4_1 = dx.Mirror(label="M4_1")
+    oc4 = dx.BeamSplitter(R=0.90, angle=45 * deg, label="OC4")
+    m4_2 = dx.Mirror(label="M4_2")
+    det4_t = dx.Plane(label="det4_t")
+    det4_r = dx.Plane(label="det4_r")
+
+    sys4 = dx.System()
+    s4 = sys4.add_source(beam4)
+    sys4.connect(s4, ic4.in_a, d=10 * mm)
+    leg1 = dx.Segment().add(dx.ThinLens(f=f4), d=f4).add(m4_1, d=f4, angle=45 * deg)
+    leg2 = dx.Segment().add(dx.ThinLens(f=f4), d=f4)
+    leg3 = dx.Segment().add(dx.ThinLens(f=f4), d=f4).add(m4_2, d=f4, angle=45 * deg)
+    leg4 = dx.Segment().add(dx.ThinLens(f=f4), d=f4)
+    sys4.connect(ic4.transmitted, leg1)
+    sys4.connect(leg1, leg2)
+    sys4.connect(leg2, oc4.in_a, d=f4)
+    sys4.connect(oc4.reflected, leg3)
+    sys4.connect(leg3, leg4)
+    sys4.connect(leg4, ic4.in_b, d=f4)
+    sys4.connect(oc4.transmitted, det4_t, d=15 * mm)
+    sys4.connect(ic4.reflected, det4_r, d=15 * mm)
+
+    sim4 = sys4.build(escalate=False, record=[det4_t, det4_r])
+    res4 = sim4.run()
+    out4_t = res4[det4_t].after
+    out4_r = res4[det4_r].after
+    assert isinstance(out4_t, GaussianBeam) and isinstance(out4_r, GaussianBeam)
+
+    p4_in = float(res4.source.power)
+    np.testing.assert_allclose(float(out4_t.power) + float(out4_r.power), p4_in, rtol=1e-10)
+    np.testing.assert_allclose(np.asarray(out4_r.Q_inv), np.asarray(expected_r4.Q_inv), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(np.asarray(out4_r.centroid), np.asarray(expected_r4.centroid), rtol=1e-11, atol=1e-12)
+    j4_r = np.asarray(out4_r.jones, dtype=complex)
+    j4_exp = np.asarray(expected_r4.jones, dtype=complex)
+    np.testing.assert_allclose(j4_r / j4_r[0], j4_exp / j4_exp[0], rtol=1e-11, atol=1e-12)
+
+    def _loss_ring(theta):
+        return sim4.run(theta)[det4_t].after.power
+
+    th0 = np.array([float(p.value) for p in sim4.parameter_data], dtype=float)
+    g_ad = np.asarray(grad(_loss_ring)(th0), dtype=float)
+    eps = 1e-6
+    g_fd = (float(_loss_ring(th0 + eps)) - float(_loss_ring(th0 - eps))) / (2.0 * eps)
+    assert np.all(np.isfinite(g_ad))
+    np.testing.assert_allclose(g_ad, [g_fd], rtol=1e-5, atol=1e-14)
+
+    # 2. 3-mirror triangular ring cavity (4f-matched, M_rt = -I) with polarized astigmatic beam:
+    #    odd number (3) of reflections splits s (y) and p (x) resonances by pi, while conserving T + R = 1.
+    L_tri = 40 * mm
+    f3 = 0.75 * L_tri
+    R3_1, R3_2 = 0.85, 0.90
+    beam3 = GaussianBeam.from_waist(w0=(0.4 * mm, 0.9 * mm), wavelength=wl, jones=[0.6, 0.8])
+    expected_r3 = _acyclic_reflected(beam3, angle=-30 * deg, d_in=10 * mm, d_out=15 * mm)
+
+    ic3 = dx.BeamSplitter(R=R3_1, angle=-30 * deg, label="IC3")
+    oc3 = dx.BeamSplitter(R=R3_2, angle=30 * deg, label="OC3")
+    m3 = dx.Mirror(label="M3")
+    det3_t = dx.Plane(label="det3_t")
+    det3_r = dx.Plane(label="det3_r")
+
+    leg3_12 = dx.Segment().add(dx.ThinLens(f=f3), d=0.75 * L_tri).add(dx.Space(d=0.25 * L_tri))
+    leg3_23 = dx.Segment().add(m3, d=L_tri, angle=30 * deg).add(dx.ThinLens(f=f3), d=0.25 * L_tri)
+
+    sys3 = dx.System()
+    s3 = sys3.add_source(beam3)
+    sys3.connect(s3, ic3.in_a, d=10 * mm)
+    sys3.connect(ic3.transmitted, leg3_12)
+    sys3.connect(leg3_12, oc3.in_a)
+    sys3.connect(oc3.reflected, leg3_23)
+    sys3.connect(leg3_23, ic3.in_b)
+    sys3.connect(oc3.transmitted, det3_t, d=15 * mm)
+    sys3.connect(ic3.reflected, det3_r, d=15 * mm)
+
+    res3 = sys3.build(escalate=False, record=[det3_t, det3_r]).run()
+    out3_t = res3[det3_t].after
+    out3_r = res3[det3_r].after
+    p3_in = float(res3.source.power)
+    p3_t = float(out3_t.power)
+    p3_r = float(out3_r.power)
+    np.testing.assert_allclose(p3_t + p3_r, p3_in, rtol=1e-10)
+    np.testing.assert_allclose(np.asarray(out3_r.Q_inv), np.asarray(expected_r3.Q_inv), rtol=1e-11, atol=1e-11)
+
+    j3_t = np.asarray(out3_t.jones, dtype=complex)
+    tx_meas = (p3_t / p3_in) * float(np.abs(j3_t[0]) ** 2 / np.sum(np.abs(j3_t) ** 2))
+    ty_meas = (p3_t / p3_in) * float(np.abs(j3_t[1]) ** 2 / np.sum(np.abs(j3_t) ** 2))
+    tx_exp, _ = _airy_rt(R3_1, R3_2, k * 3.0 * L_tri)
+    ty_exp, _ = _airy_rt(R3_1, R3_2, k * 3.0 * L_tri + np.pi)
+    np.testing.assert_allclose(tx_meas, 0.36 * tx_exp, rtol=1e-7, atol=1e-12)
+    np.testing.assert_allclose(ty_meas, 0.64 * ty_exp, rtol=1e-7, atol=1e-12)
+
+    # 3. Plano-concave Fabry-Perot with polarized GaussianBeam: BS port reflection cancels end-mirror
+    #    Jones flip so x and y polarizations resonate together without spurious pi splitting.
+    L_pw = _resonant_half_wave_length(50 * mm, wl)
+    z_r_pc = L_pw
+    w0_pc = np.sqrt(z_r_pc * wl / np.pi)
+    R_curv = L_pw + (z_r_pc * z_r_pc) / L_pw
+    beam_pc = GaussianBeam.from_waist(w0=w0_pc, wavelength=wl, jones=[0.6, 0.8])
+    ic_pc = dx.BeamSplitter(R=0.9, angle=0.0)
+    m_pc = dx.Mirror(R=R_curv)
+    det_pc = dx.Plane(label="det_pc")
+
+    sys_pc = dx.System()
+    spc = sys_pc.add_source(beam_pc)
+    sys_pc.connect(spc, ic_pc.in_a, d=0.0)
+    sys_pc.connect(ic_pc.transmitted, m_pc, d=L_pw + 0.25 * wl)
+    sys_pc.connect(m_pc, ic_pc.in_b, d=L_pw + 0.25 * wl)
+    sys_pc.connect(ic_pc.reflected, det_pc, d=10 * mm)
+    res_pc = sys_pc.build(record=[ic_pc, det_pc]).run()
+    np.testing.assert_allclose(float(res_pc[det_pc].after.power), float(res_pc.source.power), rtol=1e-6)
+    j_pc_r = np.asarray(res_pc[det_pc].after.jones, dtype=complex)
+    np.testing.assert_allclose(j_pc_r / j_pc_r[0], [1.0, -0.8 / 0.6], rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(
+        float(res_pc[ic_pc].after.power) / float(res_pc.source.power),
+        (1.0 + np.sqrt(0.9)) / (1.0 - np.sqrt(0.9)),
+        rtol=1e-4,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 7. AD gradient parity & validation / unsupported family error guards
 # ---------------------------------------------------------------------------

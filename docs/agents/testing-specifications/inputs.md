@@ -16,7 +16,7 @@ ordinary. This is the same wrapping contract as elements, not auto-real wrapping
 ParaxialState adds an abstract propagate(A,B,C,D,n) and result_columns=().
 
 ```python
-ray = Ray(x=1e-3, theta=0.01, n=1.0)
+ray = Ray.from_angle(x=1e-3, theta=0.01, n=1.0)
 ray.theta.variable()
 numerical = ray.numeric()
 out = numerical.propagate(1.0, 0.1, 0.0, 1.0, n=1.0)

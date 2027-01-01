@@ -21,24 +21,26 @@ def main():
     lens = ThinLens(f=0.2)
     lens.f.variable(bounds=(0.05, 0.5))
     target = Plane(label="Image plane")
-    system = System(source=Ray(x=0.01, theta=0.0))
+    # Rays are not small-angle: a small height keeps the answers near the paraxial ones.
+    system = System(source=Ray.from_angle(x=1e-3, wavelength=1064e-9))
     system.add(lens, z=0.1).add(target, z=0.2)
     simulation = system.build()
-    np.testing.assert_allclose(simulation.run()[target].after.x, 0.005, atol=1e-12)
+    np.testing.assert_allclose(simulation.run()[target].after.x, 0.0005, atol=1e-8)
     solution = Solver(simulation).target(
         value=lambda sim: sim[target].after.x, target=0.0, scale=0.01,
     ).solve()
     if not solution.success or not solution.feasible:
         raise RuntimeError(f"Inverse-design smoke failed: {solution.message}")
-    np.testing.assert_allclose(solution.value(lens.f), 0.1, atol=1e-6)
+    np.testing.assert_allclose(solution.value(lens.f), 0.1, atol=1e-5)
     np.testing.assert_allclose(solution.run()[target].after.x, 0.0, atol=1e-6)
     np.testing.assert_allclose(lens.f.value, 0.2)
     if "--plot" in sys.argv:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        from diffractix.plotting import plot_layout
 
-        fig, ax = solution.run().plot()
+        fig, ax = plot_layout(solution.run())
         if ax.figure is not fig:
             raise RuntimeError("Plot did not return its Figure and Axes.")
         plt.close(fig)

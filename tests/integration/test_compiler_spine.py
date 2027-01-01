@@ -635,3 +635,26 @@ def test_paraxial_2x2_and_single_class_custom_element():
     sim = dx.System(ax, dx.Space(d=0.02), source=src).build()
     res = sim.run()
     assert float(res.final.power) > 0.0
+
+
+def test_mirror_follows_the_yaw_of_the_light_when_it_changes_after_the_build():
+    def build(yaw):
+        angle = Parameter(yaw, name="yaw").variable()
+        system = dx.System(source=dx.GaussianBeam.from_waist(w0=1e-3, wavelength=1e-6, n=1.0))
+        system.add(dx.Plane(), frame=Frame(z=0.1, yaw=angle))
+        # Only a value says how far this one is, so the light comes to it in a frame that is made from another frame.
+        system.add(dx.Mirror(), frame=Frame(x=0.01 * np.sin(angle), z=0.2, yaw=np.pi / 4))
+        end = dx.Plane()
+        system.add(end, d=0.1)
+        sim = system.build()
+        return sim, end, [d.parameter_index for d in sim.parameter_data if d.parameter_id == id(angle)]
+
+    sim, end, (at,) = build(0.0)
+    values = np.array(sim.initial_values.values, dtype=float)
+    values[at] = 0.02
+    other, other_end, _ = build(0.02)
+    got, want = sim.run(values)[end].before.frame, other.run()[other_end].before.frame
+    np.testing.assert_allclose(np.asarray(got.rotation_matrix()), np.asarray(want.rotation_matrix()), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(got.position()), np.asarray(want.position()), atol=1e-12)
+    # A tilted plane does not turn the light: it meets the mirror along z.
+    np.testing.assert_allclose(float(got.yaw), -np.pi / 2, atol=1e-12)

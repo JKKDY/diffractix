@@ -17,6 +17,7 @@ from diffractix.compiler.context import CompileContext
 from diffractix.compiler.flatten import (
     _as_node,
     _concrete,
+    _diffract_axis_frame,
     _normalize_record_mode,
     _reflect_axis_frame,
     _should_record,
@@ -39,6 +40,8 @@ from diffractix.compiler.scc import (
 from diffractix.composites.composite import CompositeElement
 from diffractix.elements.beam_splitter import BeamSplitter, Port
 from diffractix.elements.element import OpticalElement
+from diffractix.elements.mirror import Mirror
+from diffractix.elements.plane import Plane
 from diffractix.elements.space import Space
 from diffractix.geometry.frame import Frame, _extract_euler_np
 from diffractix.graph import Literal, Node, Parameter, compile_graph, walk_ast
@@ -48,7 +51,10 @@ from diffractix.simulation.simulation import Simulation
 from diffractix.states.combine import combine_states
 from diffractix.states.family import Family
 from diffractix.states.field import Field
+from diffractix.states.gaussian import GaussianBeam
+from diffractix.states.moment import MomentBeam
 from diffractix.states.protocols import Diagnostics
+from diffractix.states.ray_bundle import RayBundle
 from diffractix.states.state import OpticalState
 from diffractix.system.errors import SystemValidationError
 from diffractix.system.info import ElementData, ParameterData, Placement
@@ -266,7 +272,9 @@ def _resolve_placement_chain(
 
             length = leaf.element_length
             length_conc = _concrete(length, bindings)
-            if leaf.reflects_axis:
+            if leaf.diffraction_order_params is not None:
+                frame_out = _diffract_axis_frame(cur_frame, frame_in, leaf, cur_n, bindings)
+            elif leaf.reflects_axis:
                 frame_out = _reflect_axis_frame(cur_frame, frame_in, bindings)
             elif length_conc is not None and length_conc == 0.0:
                 frame_out = frame_in
@@ -430,6 +438,45 @@ def _compile_polychromatic_graph_system(
         extra_constraints=result_callables,
         bindings=system._bindings,
     )
+
+
+def _splitter_port_stages(
+    family: Family,
+    f_in: Frame,
+    bs_frame: Frame,
+    f_out: Frame,
+    n: Node,
+    *,
+    reflect: bool,
+    ctx: CompileContext,
+    bindings: dict[Any, Any],
+) -> list[CompiledStage]:
+    """Stages that take light arriving along ``f_in`` out of a splitter, along ``f_out``.
+
+    A reflecting port acts as a flat mirror in the splitter plane, a transmitting
+    one as a plane. No stages are returned if that does not lead along ``f_out``
+    (as for collinear inputs): the light is then only given the output frame.
+    """
+    steps = []
+    if reflect:
+        mirrored = _reflect_axis_frame(f_in, bs_frame, bindings)
+        steps.append((Mirror(label="_bs_mirror"), bs_frame, mirrored))
+        f_in = mirrored
+    z_in, z_out = (
+        np.asarray(f.numeric(bindings).rotation_matrix(), dtype=float)[:, 2] for f in (f_in, f_out)
+    )
+    if np.dot(z_in, z_out) < 1.0 - 1e-6:
+        return []
+    steps.append((Plane(label="_bs_port"), f_out, f_out))
+
+    stages = []
+    for element, frame_in, frame_out in steps:
+        node = AtomicNode(
+            element=element, frame_in=frame_in, frame_out=frame_out, n_in=n, n_out=n,
+            probe_index=None, record_before=False, record_after=False, label=element.label,
+        )
+        stages.append(family.lower(node, _register_ir_node_roots(node, ctx), ctx))
+    return stages
 
 
 def compile_graph_system(
@@ -811,6 +858,7 @@ def compile_graph_system(
     ctx = CompileContext(bindings=bindings, ambient_n=system.ambient_n)
 
     source_inputs: dict[int, tuple[SimulationInput, Any]] = {}
+    source_poses: dict[int, tuple[Frame, Any]] = {}
     node_out_family: dict[tuple[int, str], Family] = {}
     node_out_coherence: dict[tuple[int, str], frozenset[Any]] = {}
 
@@ -823,11 +871,14 @@ def compile_graph_system(
             initial_state=src.state,
         )
         source_inputs[sid] = (sim_input, src.coherence_id)
+        if src.frame is not None:
+            source_poses[sid] = (src.frame, src.frame.register_roots(ctx))
         node_out_family[(sid, "out")] = _resolve_initial_family(src.state, model)
         node_out_coherence[(sid, "out")] = frozenset((src.coherence_id,))
 
     compiled_linear: dict[int, list[CompiledStage]] = {}
     compiled_edge_drifts: dict[tuple[int, str], list[CompiledStage]] = {}
+    compiled_ports: dict[tuple[int, str, str], list[CompiledStage]] = {}
     compiled_bs: dict[int, tuple[BeamSplitter, dict[str, Any], Frame, Any, Frame, Any, int | None]] = {}
     scc_runners: dict[
         int,
@@ -848,6 +899,10 @@ def compile_graph_system(
         if isinstance(obj, SourceNode):
             sim_in, cid = source_inputs[nid]
             st = _tag_coherence(sim_in.construct(values), cid)
+            if nid in source_poses:
+                # add_source(frame=) places the light: its state is relative to that frame.
+                frame, frame_slots = source_poses[nid]
+                st = replace(st, frame=frame.with_values(frame_slots, values))
             port_states[(nid, "out")] = st
             return (st if nid == primary_source_id else None), st
 
@@ -875,8 +930,25 @@ def compile_graph_system(
             frame_t_num = ft.with_values(ft_slots, values)
             frame_r_num = fr.with_values(fr_slots, values)
 
-            out_t = combine_states(st_a, st_b, t_a, r_ab, frame_out=frame_t_num, escalate=escalate)
-            out_r = combine_states(st_a, st_b, r_ba, t_b, frame_out=frame_r_num, escalate=escalate)
+            def _combine_port(out_port: str, c_a: Any, c_b: Any, frame: Frame) -> OpticalState | None:
+                states = []
+                staged = False
+                for port_name, st in (("in_a", st_a), ("in_b", st_b)):
+                    stages = compiled_ports.get((nid, port_name, out_port), ())
+                    if st is not None:
+                        cid = getattr(st, "coherence_id", 0)
+                        for stage in stages:
+                            st, _ = stage.execute(st, values)
+                            st = _tag_coherence(st, cid)
+                        staged = staged or bool(stages)
+                    states.append(st)
+                # A single beam that was taken to the port keeps its own frame.
+                if staged and (states[0] is None or states[1] is None):
+                    frame = None
+                return combine_states(*states, c_a, c_b, frame_out=frame, escalate=escalate)
+
+            out_t = _combine_port("transmitted", t_a, r_ab, frame_t_num)
+            out_r = _combine_port("reflected", r_ba, t_b, frame_r_num)
 
             port_states[(nid, "transmitted")] = out_t
             port_states[(nid, "reflected")] = out_r
@@ -943,6 +1015,7 @@ def compile_graph_system(
                 _compile_linear_chain,
                 _make_element_data,
                 _tag_coherence,
+                _splitter_port_stages,
                 clean_probes,
                 escalate=escalate,
             )
@@ -980,6 +1053,20 @@ def compile_graph_system(
                         )
                         compiled_edge_drifts[(nid, port_name)] = [st for st, _ in stages_d]
                         in_fams[-1] = fam_after
+
+                # A splitter mirrors what it reflects: beams and rays are re-expressed for each port.
+                if in_fams[-1].produces in (GaussianBeam, MomentBeam, RayBundle):
+                    f_in, n_in = port_out_pose[(edge.src_id, edge.src_port)]
+                    if edge.d is not None:
+                        f_in = f_in.translated(dz=edge.d)
+                    for out_port, f_out, reflect in (
+                        ("transmitted", rbs.frame_t, port_name == "in_b"),
+                        ("reflected", rbs.frame_r, port_name == "in_a"),
+                    ):
+                        compiled_ports[(nid, port_name, out_port)] = _splitter_port_stages(
+                            in_fams[-1], f_in, rbs.frame, f_out, n_in,
+                            reflect=reflect, ctx=ctx, bindings=bindings,
+                        )
 
             bs_slots = obj.register_roots(ctx)
             ft_slots = rbs.frame_t.register_roots(ctx)

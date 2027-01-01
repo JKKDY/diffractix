@@ -26,7 +26,7 @@ you compare what each source model tells you about the same layout.
 
 ## Display the figures
 
-`system.build().run().plot()` returns the Matplotlib figure and axes. The script
+`plot_layout(system.build().run())` returns the Matplotlib figure and axes. The script
 sets a title on each axes and calls `plt.show()` once to display all three
 figures. You can use `figure.savefig("trace.png")` to save a figure.
 

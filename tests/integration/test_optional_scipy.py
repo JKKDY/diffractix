@@ -10,6 +10,26 @@ from textwrap import dedent
 import pytest
 
 
+def test_import_and_gaussian_simulation_without_scipy():
+    code = dedent("""
+        import sys
+
+        sys.modules["scipy"] = None
+
+        import diffractix as dx
+
+        beam = dx.GaussianBeam.from_waist(w0=1e-3, wavelength=1e-6)
+        result = dx.System(dx.ThinLens(f=0.1), source=beam).build().run()
+        assert float(result.final.wx) > 0
+        assert not any(name.startswith("scipy.") for name in sys.modules)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True,
+        env={**os.environ, "DIFFRACTIX_BACKEND": "autograd"}, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_affine_gap_reduction_and_default_solve_without_scipy():
     pytest.importorskip("nlopt")
     code = dedent("""
@@ -27,7 +47,7 @@ def test_affine_gap_reduction_and_default_solve_without_scipy():
         assert "scipy.optimize" not in sys.modules
         z1 = Parameter(0.04).variable(bounds=(0.02, 0.10))
         z2 = Parameter(0.08).variable(bounds=(0.04, 0.12))
-        system = System(source=Ray(x=0, theta=0))
+        system = System(source=Ray.from_angle(x=0, theta=0))
         system.add(Plane(), z=z1).add(Plane(), z=z2)
         solver = Solver(system.build()).target(z1 - 0.06, z2 - 0.07)
         solver.require(z2 >= 0.05, label="minimum position")

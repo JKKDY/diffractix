@@ -17,6 +17,7 @@ from diffractix.graph import InputNode, Literal, Node, Parameter, clone_ast, eva
 from diffractix.states.state import OpticalState
 from diffractix.system.errors import SystemValidationError
 from diffractix.system.info import CallSite, ElementData, Placement
+from diffractix.system.symbols import WAVELENGTH
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,93 @@ def _reflect_axis_frame(
         x=mirror_frame.x,
         y=mirror_frame.y,
         z=mirror_frame.z,
+        yaw=yaw_out,
+        pitch=pitch_out,
+        roll=roll_out,
+    )
+
+
+def _diffract_axis_frame(
+    incoming_frame: Frame,
+    grating_frame: Frame,
+    element: OpticalElement,
+    n_cur: Node,
+    bindings: dict[Any, Any],
+) -> Frame:
+    """Compute nominal outgoing optical-axis Frame after a single-order grating."""
+    params = element.diffraction_order_params
+    assert params is not None
+    period_node, order, reflective = params
+    if order == 0:
+        if reflective:
+            return _reflect_axis_frame(incoming_frame, grating_frame, bindings)
+        return Frame(
+            x=grating_frame.x,
+            y=grating_frame.y,
+            z=grating_frame.z,
+            yaw=incoming_frame.yaw,
+            pitch=incoming_frame.pitch,
+            roll=incoming_frame.roll,
+        )
+
+    fallback = (
+        _reflect_axis_frame(incoming_frame, grating_frame, bindings)
+        if reflective
+        else Frame(
+            x=grating_frame.x,
+            y=grating_frame.y,
+            z=grating_frame.z,
+            yaw=incoming_frame.yaw,
+            pitch=incoming_frame.pitch,
+            roll=incoming_frame.roll,
+        )
+    )
+    wl_node = bindings.get(WAVELENGTH.key)
+    if wl_node is None:
+        return fallback
+    try:
+        wl_val = float(evaluate_ast(_as_node(wl_node), bindings))
+        n_val = float(evaluate_ast(_as_node(n_cur), bindings))
+        p_val = float(evaluate_ast(_as_node(period_node), bindings))
+        r_in = np.asarray(incoming_frame.numeric(bindings).rotation_matrix(), dtype=float)
+        r_g = np.asarray(grating_frame.numeric(bindings).rotation_matrix(), dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return fallback
+
+    if p_val <= 0.0 or n_val <= 0.0:
+        return fallback
+
+    r_in_local = r_g.T @ r_in
+    e1_in, e2_in, s_in = r_in_local[:, 0], r_in_local[:, 1], r_in_local[:, 2]
+    sx_out = float(s_in[0]) + (order * wl_val) / (n_val * p_val)
+    sy_out = float(s_in[1])
+    sz_out_sq = 1.0 - sx_out * sx_out - sy_out * sy_out
+    if sz_out_sq <= 0.0:
+        return fallback
+
+    sz_sign = (-1.0 if reflective else 1.0) if s_in[2] >= 0.0 else (1.0 if reflective else -1.0)
+    s_out = np.array([sx_out, sy_out, sz_sign * np.sqrt(sz_out_sq)], dtype=float)
+    if reflective:
+        e1_m = np.array([-e1_in[0], -e1_in[1], e1_in[2]], dtype=float)
+        e2_m = np.array([e2_in[0], e2_in[1], -e2_in[2]], dtype=float)
+        s_m = np.array([s_in[0], s_in[1], -s_in[2]], dtype=float)
+    else:
+        e1_m, e2_m, s_m = e1_in, e2_in, s_in
+
+    s_sum = s_m + s_out
+    denom = 0.5 * float(np.dot(s_sum, s_sum))
+    if denom > 1e-12:
+        e1_out = e1_m - (float(np.dot(e1_m, s_out)) / denom) * s_sum
+        e2_out = e2_m - (float(np.dot(e2_m, s_out)) / denom) * s_sum
+    else:
+        e1_out = -e1_m
+        e2_out = e2_m
+    r_out = r_g @ np.column_stack([e1_out, e2_out, s_out])
+    yaw_out, pitch_out, roll_out = _extract_euler_np(r_out)
+    return Frame(
+        x=grating_frame.x,
+        y=grating_frame.y,
+        z=grating_frame.z,
         yaw=yaw_out,
         pitch=pitch_out,
         roll=roll_out,
@@ -527,7 +615,9 @@ def flatten_and_resolve(system, record: Any = "all") -> ResolvedSystem:
             frame_in = current_frame
 
         # Compute outgoing axis frame
-        if element.reflects_axis:
+        if element.diffraction_order_params is not None:
+            frame_out = _diffract_axis_frame(current_frame, frame_in, element, current_n, bindings)
+        elif element.reflects_axis:
             frame_out = _reflect_axis_frame(current_frame, frame_in, bindings)
         elif not _is_zero_value(element.element_length, bindings):
             frame_out = frame_in.translated(dz=element.element_length)

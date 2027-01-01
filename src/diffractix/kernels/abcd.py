@@ -318,3 +318,102 @@ def rotate_4x4(M_4x4: Any, cos_phi: Any, sin_phi: Any) -> Any:
         xp.stack([z, z, sin_phi, cos_phi]),
     ])
     return xp.dot(R4, xp.dot(M_4x4, R4.T))
+
+
+def diffraction_order_step(
+    R_in_local: Any,
+    n_in: Any,
+    n_out: Any,
+    wavelength: Any,
+    period: Any,
+    order: int,
+    reflective: bool,
+    *,
+    require_propagating: bool = True,
+) -> tuple[Any, Any, Any]:
+    """3D conical first-order grating triad and 4x4 ``(A, D)`` matrix in grating frame.
+
+    Parameters
+    ----------
+    R_in_local : array, shape (3, 3)
+        Incoming right-handed beam triad ``[e1_in, e2_in, s_in]`` expressed in the
+        grating frame (grooves along ``y``, normal along ``z``).
+    n_in, n_out : scalar
+        Incident and outgoing medium refractive indices.
+    wavelength : scalar
+        Vacuum wavelength [m] (unused when ``order == 0``).
+    period : scalar
+        Grating period [m].
+    order : int
+        Diffraction order ``m``.
+    reflective : bool
+        ``False`` for transmission, ``True`` for reflection.
+    require_propagating : bool, default True
+        Whether to guard ``sz_out_sq > 0`` with :func:`require`.
+
+    Returns
+    -------
+    R_out_local : array, shape (3, 3)
+        Outgoing right-handed beam triad ``[e1_out, e2_out, s_out]`` in grating frame.
+    M_4x4 : array, shape (4, 4)
+        First-order symplectic ABCD matrix ``block_diag(A, D)`` (excluding the
+        flat-mirror x-reflection already applied to the beam state when ``reflective``).
+    propagating : scalar bool
+        Whether the diffracted order propagates (``sz_out_sq > 0``).
+    """
+    e1_in = R_in_local[:, 0]
+    e2_in = R_in_local[:, 1]
+    s_in = R_in_local[:, 2]
+
+    ratio = n_in / n_out
+    shift = 0.0 * (s_in[0] + period) if order == 0 else (order * wavelength) / (n_out * period)
+    sx_out = ratio * s_in[0] + shift
+    sy_out = ratio * s_in[1]
+    sz_out_sq = 1.0 - sx_out * sx_out - sy_out * sy_out
+    prop = sz_out_sq > 0.0
+    if require_propagating:
+        require(xp.all(prop), "DiffractionOrder: order does not propagate.")
+
+    sz_out_abs = xp.sqrt(xp.where(prop, sz_out_sq, 1.0))
+    sz_sign = xp.where(s_in[2] >= 0.0, -1.0 if reflective else 1.0, 1.0 if reflective else -1.0)
+    s_out_raw = xp.stack([sx_out, sy_out, sz_sign * sz_out_abs])
+
+    if reflective:
+        e1_m = xp.stack([-e1_in[0], -e1_in[1], e1_in[2]])
+        e2_m = xp.stack([e2_in[0], e2_in[1], -e2_in[2]])
+        s_m = xp.stack([s_in[0], s_in[1], -s_in[2]])
+    else:
+        e1_m, e2_m, s_m = e1_in, e2_in, s_in
+
+    s_out = xp.where(prop, s_out_raw, s_m)
+    s_sum = s_m + s_out
+    denom = 0.5 * xp.dot(s_sum, s_sum)
+    ok = denom > 1e-12
+    denom_safe = xp.where(ok, denom, 1.0)
+    e1_out = xp.where(ok, e1_m - (xp.dot(e1_m, s_out) / denom_safe) * s_sum, -e1_m)
+    e2_out = xp.where(ok, e2_m - (xp.dot(e2_m, s_out) / denom_safe) * s_sum, e2_m)
+    R_out_local = xp.stack([e1_out, e2_out, s_out], axis=1)
+
+    sm_z_safe = xp.where(xp.abs(s_m[2]) > 1e-12, s_m[2], 1.0)
+    so_z_safe = xp.where(xp.abs(s_out[2]) > 1e-12, s_out[2], 1.0)
+    P_m = xp.stack([
+        e1_m[:2] - (e1_m[2] / sm_z_safe) * s_m[:2],
+        e2_m[:2] - (e2_m[2] / sm_z_safe) * s_m[:2],
+    ], axis=1)
+    E_m = xp.stack([e1_m[:2], e2_m[:2]], axis=1)
+    P_out = xp.stack([
+        e1_out[:2] - (e1_out[2] / so_z_safe) * s_out[:2],
+        e2_out[:2] - (e2_out[2] / so_z_safe) * s_out[:2],
+    ], axis=1)
+    E_out = xp.stack([e1_out[:2], e2_out[:2]], axis=1)
+
+    A = xp.dot(E_out.T, P_m)
+    D = ratio * xp.dot(P_out.T, E_m)
+    z = 0.0 * A[0, 0]
+    M = xp.stack([
+        xp.stack([A[0, 0], A[0, 1], z, z]),
+        xp.stack([A[1, 0], A[1, 1], z, z]),
+        xp.stack([z, z, D[0, 0], D[0, 1]]),
+        xp.stack([z, z, D[1, 0], D[1, 1]]),
+    ])
+    return R_out_local, M, prop

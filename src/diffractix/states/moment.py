@@ -20,16 +20,9 @@ from diffractix.elements.protocols import (
 )
 from diffractix.geometry import Frame
 from diffractix.graph import Node
-from diffractix.kernels.abcd import (
-    abcd_curved_mirror,
-    abcd_free_space,
-    abcd_oblique_interface,
-    incidence_geometry as _incidence_geometry,
-    rotate_2x2 as _rotate_2x2,
-    rotate_4x4 as _rotate_4x4,
-)
 from diffractix.simulation.info import CompiledStage
 from diffractix.states.family import Family
+from diffractix.states.gaussian import _apply_atomic_raw, _Width
 from diffractix.states.protocols import Diagnostics, MomentLike, MomentState
 from diffractix.states.state import Beam, OpticalState
 from diffractix.system.symbols import WAVELENGTH
@@ -125,6 +118,10 @@ class MomentBeam(Beam):
     real first-order ABCD evolution ``V_1 = M V_0 M^T``, both ``n^4 * det(V)`` and
     the canonical reduced determinant ``det(V_red) = det(S_n V S_n)`` with
     ``S_n = diag(1, 1, n, n)`` are exact invariants across index-changing interfaces.
+
+    The beam follows the poses of the elements as a ``GaussianBeam`` does: after
+    propagation, ``centroid`` and ``V`` are given in the axes of ``frame``, the frame
+    of the beam itself.
     """
 
     V: Any
@@ -382,6 +379,31 @@ class MomentBeam(Beam):
 # ---------------------------------------------------------------------------
 
 
+def _step_V(V: Any, u: Any, log_a: Any, M: Any, s: Any | None = None) -> tuple[Any, Any, Any, Any]:
+    """Advance the covariance ``V`` and the central ray through one real ABCD step (no phase)."""
+    V_1 = xp.dot(xp.dot(M, V), M.T)
+    u_1 = xp.dot(M, u)
+    if s is not None:
+        u_1 = u_1 + s
+    return 0.5 * (V_1 + V_1.T), u_1, log_a, 0.0
+
+
+def _turn_V(V: Any, R: Any) -> Any:
+    """``V`` in transverse axes turned by the 2x2 matrix ``R``: places and slopes turn alike."""
+    z = 0.0 * R[0, 0]
+    R4 = xp.stack([
+        xp.stack([R[0, 0], R[0, 1], z, z]),
+        xp.stack([R[1, 0], R[1, 1], z, z]),
+        xp.stack([z, z, R[0, 0], R[0, 1]]),
+        xp.stack([z, z, R[1, 0], R[1, 1]]),
+    ])
+    return xp.dot(R4, xp.dot(V, R4.T))
+
+
+# The geometry is that of a Gaussian beam, with a covariance matrix in place of ``Q_inv``.
+_COVARIANCE = _Width(step=_step_V, turn=_turn_V, mirror=lambda V, s2, s4: s4[:, None] * V * s4[None, :])
+
+
 def _moment_step(
     V: Any,
     centroid: Any,
@@ -394,56 +416,13 @@ def _moment_step(
     values: Any,
 ) -> tuple[Any, Any, Any, Any, Frame]:
     """Execute one real lossless ABCD step on ``(V, centroid, power)``."""
-    el = node.element
-    el_num = el.with_values(node_slots["element"], values)
-    frame_out = node.frame_out.with_values(node_slots["frame_out"], values)
-    n_out = values[node_slots["n_out"]]
-
-    if is_identity_element(el):
-        return V, centroid, power, n_out, frame_out
-
-    if el.is_propagation:
-        d = el_num.element_length
-        M = abcd_free_space(d)
-        s = None
-        power_1 = power
-    elif el.interface_branch == "t":
-        surface = el_num.surface
-        n1 = values[node_slots["n_in"]]
-        n2 = n_out
-        C_surf = surface.curvature()
-        frame_in = node.frame_in.with_values(node_slots["frame_in"], values)
-        rel = frame_in.relative_to(frame_cur)
-        cos_i, sin2_i, cos_phi, sin_phi = _incidence_geometry(rel)
-        C_ts = _rotate_2x2(C_surf, cos_phi, -sin_phi)
-        M_ts = abcd_oblique_interface(n1, n2, C_ts, cos_theta_i=cos_i, sin2_theta_i=sin2_i)
-        M = _rotate_4x4(M_ts, cos_phi, sin_phi)
-        s = None
-        power_1 = power
-    elif el.interface_branch == "r":
-        surface = el_num.surface
-        refl = el_num.reflectivity
-        C_surf = surface.curvature()
-        frame_in = node.frame_in.with_values(node_slots["frame_in"], values)
-        rel = frame_in.relative_to(frame_cur)
-        cos_i, _, cos_phi, sin_phi = _incidence_geometry(rel)
-        C_ts = _rotate_2x2(C_surf, cos_phi, -sin_phi)
-        M_ts = abcd_curved_mirror(C_ts, cos_theta_i=cos_i)
-        M = _rotate_4x4(M_ts, cos_phi, sin_phi)
-        s = None
-        power_1 = power * refl
-    elif isinstance(el, Paraxial4x4):
-        M, s = el_num.paraxial_4x4(n_cur, wavelength)
-        power_1 = power
-    else:
-        raise TypeError(f"MomentFamily cannot lower element {type(el).__name__}.")
-
-    V_1 = xp.dot(xp.dot(M, V), M.T)
-    V_1 = 0.5 * (V_1 + V_1.T)
-    centroid_1 = xp.dot(M, centroid)
-    if s is not None:
-        centroid_1 = centroid_1 + s
-    return V_1, centroid_1, power_1, n_out, frame_out
+    V_1, centroid_1, _, _, _, _, n_out, frame_out = _apply_atomic_raw(
+        V, centroid, 0.0, 1.0, 0.0, None, n_cur, wavelength, frame_cur, node, node_slots, values,
+        width=_COVARIANCE,
+    )
+    if node.element.interface_branch == "r":
+        power = power * node.element.with_values(node_slots["element"], values).reflectivity
+    return V_1, centroid_1, power, n_out, frame_out
 
 
 def _probe_node_value(node: Any, bindings: Any) -> Any:
@@ -505,6 +484,8 @@ class MomentFamily(Family):
             return True
         if element.interface_branch is not None:
             return bool(getattr(element, "surface", None) is not None and element.surface.is_paraxial_exact)
+        if element.diffraction_order_params is not None:
+            return True
         if isinstance(element, JonesMask):
             return False
         if isinstance(element, Paraxial4x4):

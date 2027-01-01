@@ -7,7 +7,7 @@ from .beam_splitter import BeamSplitter, Port
 from .cylindrical_lens import CylindricalLens
 from .element import OpticalElement
 from .filter import Filter
-from .grating import Grating
+from .grating import DiffractionOrder, Grating
 from .grin import GRIN
 from .interface import Interface
 from .jones import Jones, Polarizer, Retarder
@@ -53,6 +53,7 @@ __all__ = [
     "GaussianAperture",
     "Filter",
     "Grating",
+    "DiffractionOrder",
     "Polarizer",
     "Retarder",
     "Jones",

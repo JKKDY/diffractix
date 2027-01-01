@@ -156,14 +156,16 @@ stations = (
 # between them are generated automatically, and a gap that would be negative is
 # infeasible, which keeps the lenses in order.
 
-# Absolute position of each lens's front surface
+# Absolute position of each lens's front surface. Each lens stays in its bay
+# between the neighbouring stations. Without these bounds the solve is poorly
+# conditioned, and its length swings widely with rounding errors.
 # --8<-- [start:layout]
-expander1_z = Parameter(135 * mm, name="Expander 1 position").variable()
-relay1_z = Parameter(270 * mm, name="Relay 1 position").variable()
-expander2_z = Parameter(365 * mm, name="Expander 2 position").variable()
-relay2_z = Parameter(500 * mm, name="Relay 2 position").variable()
-expander3_z = Parameter(675 * mm, name="Expander 3 position").variable()
-focusing_z = Parameter(720 * mm, name="Focusing lens position").variable()
+expander1_z = Parameter(135 * mm, name="Expander 1 position").variable(bounds=(20 * mm, 190 * mm))
+relay1_z = Parameter(270 * mm, name="Relay 1 position").variable(bounds=(220 * mm, 420 * mm))
+expander2_z = Parameter(365 * mm, name="Expander 2 position").variable(bounds=(220 * mm, 420 * mm))
+relay2_z = Parameter(500 * mm, name="Relay 2 position").variable(bounds=(455 * mm, 615 * mm))
+expander3_z = Parameter(675 * mm, name="Expander 3 position").variable(bounds=(630 * mm, 740 * mm))
+focusing_z = Parameter(720 * mm, name="Focusing lens position").variable(bounds=(630 * mm, 740 * mm))
 positions = (expander1_z, relay1_z, expander2_z, relay2_z, expander3_z, focusing_z)
 
 system = System(source=source)
@@ -217,9 +219,13 @@ solver.require(sim[expander2].z_start - sim[relay1.back].z_end >= MIN_LENS_GAP,
 solver.require(sim[workpiece].z_start - sim[focusing_lens.back].z_end >= MIN_WORKING_DISTANCE,
                label="Working distance")
 
-# Paraxial limit: the Gaussian divergence stays below the limit after every element.
-for stage in sim.stages:
-    solver.require(stage.after.divergence_angle <= MAX_DIVERGENCE)
+# Paraxial limit: the Gaussian divergence stays below the limit. Only lens surfaces
+# can raise it (free space keeps it, and a flat crystal face restores it on the way
+# out), so they are enough. Fewer constraints also make each iteration cheaper.
+powered = (expander1, expander2, expander3,
+           *(surface for lens in thick_lenses for surface in (lens.front, lens.back)))
+for element in powered:
+    solver.require(sim[element].after.divergence_angle <= MAX_DIVERGENCE, label=f"{element.label} divergence")
 
 # Apertures. Between a module's entrance and exit the beam has no power, so
 # checking both stations bounds it inside the module as well.

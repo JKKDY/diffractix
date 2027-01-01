@@ -33,10 +33,10 @@ This simple example demonstrates how to optimize the focal length of a lens such
 
 ```python
 from diffractix import Plane, Ray, Solver, System, ThinLens
-from diffractix.units import mm
+from diffractix.units import mm, nm
 
 # Define the source and optical elements.
-ray = Ray(x=10 * mm, theta=0.0)
+ray = Ray.from_angle(x=10 * mm, theta=0.0, wavelength=1064 * nm)
 lens = ThinLens(f=200 * mm).variable(f=(50 * mm, 500 * mm))
 image_plane = Plane(label="Image plane")
 
@@ -64,9 +64,12 @@ print(f"Image height: {initial[image_plane].after.x / mm:.1f} -> "
 
 Expected Output:
 ```text
-Focal length: 200.0 -> 100.0 mm
+Focal length: 200.0 -> 100.5 mm
 Image height: 5.0 -> 0.0 mm
 ```
+
+The solved focal length is slightly longer than the 100 mm paraxial distance because `Ray` uses
+exact non-paraxial deflection rather than the small-angle approximation.
 
 ## Programming model
 

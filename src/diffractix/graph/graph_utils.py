@@ -122,7 +122,7 @@ def clone_ast(node: Node, memo: dict[int, Node] | None = None) -> Node:
     return clone(node)
 
 
-def walk_ast(roots: Sequence[Node], bindings:Mapping = {}):
+def walk_ast(roots: Sequence[Node], bindings: Mapping = {}):
     """
     Walk the reachable AST once in depth-first order.
 
@@ -130,44 +130,59 @@ def walk_ast(roots: Sequence[Node], bindings:Mapping = {}):
     are therefore visited only once.
     """
     seen = set()  # ids of seen nodes
-    active = set()  # ids of notes currently being processed
-
-    def get_children(node: Node, bindings) -> tuple[Node, ...]:
-        if isinstance(node, (Literal, Parameter)):
-            return ()
-        if isinstance(node, BinaryOp):
-            return node.left, node.right
-        if isinstance(node, UnaryOp):
-            return (node.operand,)
-        if isinstance(node, InputNode):
-            if node.node is None:
-                raise UnresolvedInputError("Encountered an empty InputNode.")
-            return (node.node,)
-        if isinstance(node, Symbol):
-            if node.key not in bindings:
-                return ()
-            value = bindings[node.key]
-            return (value,) if isinstance(value, Node) else () # bindings can be AST 
-
-        raise UnsupportedNodeError(f"Unsupported AST node type: {type(node).__name__}")
-
-    def visit(node: Node):
-        node_id = id(node)
-
-        if node_id in active:
-            raise ASTCycleError(f"Cycle detected at {describe_node(node)}.")
-        if node_id in seen:
-            return
-
-        seen.add(node_id)
-        active.add(node_id)
-
-        yield node
-        for child in get_children(node, bindings):
-            yield from visit(child)
-        active.remove(node_id)
+    active = set()  # ids of nodes currently being processed
 
     for root in roots:
         if not isinstance(root, Node):
             raise TypeError(f"AST root must be a Node, got {type(root).__name__}.")
-        yield from visit(root)
+        if id(root) in seen:
+            continue
+
+        stack: list[Node | int] = [root]
+        while stack:
+            node = stack.pop()
+            if type(node) is int:
+                active.remove(node)
+                continue
+
+            node_id = id(node)
+            if node_id in active:
+                raise ASTCycleError(f"Cycle detected at {describe_node(node)}.")
+            if node_id in seen:
+                continue
+
+            if isinstance(node, BinaryOp):
+                seen.add(node_id)
+                active.add(node_id)
+                stack.append(node_id)
+                stack.append(node.right)
+                stack.append(node.left)
+                yield node
+            elif isinstance(node, (Literal, Parameter)):
+                seen.add(node_id)
+                yield node
+            elif isinstance(node, UnaryOp):
+                seen.add(node_id)
+                active.add(node_id)
+                stack.append(node_id)
+                stack.append(node.operand)
+                yield node
+            elif isinstance(node, InputNode):
+                if node.node is None:
+                    raise UnresolvedInputError("Encountered an empty InputNode.")
+                seen.add(node_id)
+                active.add(node_id)
+                stack.append(node_id)
+                stack.append(node.node)
+                yield node
+            elif isinstance(node, Symbol):
+                seen.add(node_id)
+                if node.key in bindings:
+                    value = bindings[node.key]
+                    if isinstance(value, Node):
+                        active.add(node_id)
+                        stack.append(node_id)
+                        stack.append(value)
+                yield node
+            else:
+                raise UnsupportedNodeError(f"Unsupported AST node type: {type(node).__name__}")

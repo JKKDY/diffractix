@@ -450,3 +450,34 @@ def ray_mask_deflect(
     dz_new = xp.where(valid, dz_sign * xp.sqrt(rad_safe), 0.0)
     d_out = xp.stack([dx_new, dy_new, dz_new], axis=-1)
     return d_out, valid
+
+
+def diffraction_order_deflect(
+    d: Any,
+    n: Any,
+    wavelength: Any | None,
+    period: Any,
+    order: int,
+    reflective: bool,
+) -> tuple[Any, Any]:
+    """Deflect ray direction(s) in a 1D grating frame via the exact 3D grating equation.
+
+    Grooves run along ``y`` and periodicity along ``x`` with normal along ``z``.
+    Works for light arriving from either side (``dz > 0`` or ``dz < 0``).
+    Non-propagating (evanescent) orders are marked ``valid = False`` with ``dz = 0``.
+    """
+    d_arr = _as_array(d)
+    sx_in = d_arr[..., 0]
+    sy_in = d_arr[..., 1]
+    sz_in = d_arr[..., 2]
+
+    shift = 0.0 * (sx_in + period) if order == 0 else (order * wavelength) / (n * period)
+    sx_out = sx_in + shift
+    sy_out = sy_in
+    sz_out_sq = 1.0 - sx_out * sx_out - sy_out * sy_out
+    valid = sz_out_sq > 0.0
+    rad_safe = xp.where(valid, sz_out_sq, 1.0)
+    sz_sign = xp.where(sz_in >= 0.0, -1.0 if reflective else 1.0, 1.0 if reflective else -1.0)
+    sz_out = xp.where(valid, sz_sign * xp.sqrt(rad_safe), 0.0)
+    d_out = xp.stack([sx_out, sy_out, sz_out], axis=-1)
+    return d_out, valid

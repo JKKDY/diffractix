@@ -106,6 +106,12 @@ class Node:
         KeyError
             If a reached `Symbol` has no entry in `bindings`.
         """
+        node_type = type(self)
+        if node_type is Literal:
+            return False
+        if node_type is Parameter:
+            return self._is_variable
+
         from .graph_utils import walk_ast
 
         has_variable = False
@@ -518,6 +524,18 @@ class Parameter(Node):
     @staticmethod
     def _validate_bounds(lower_bound, upper_bound) -> None:
         """Validate a `Parameter`'s numerical interval."""
+        if (
+            (type(lower_bound) is float or type(lower_bound) is int)
+            and (type(upper_bound) is float or type(upper_bound) is int)
+        ):
+            if math.isnan(lower_bound):
+                raise ValueError("lower_bound must not be NaN.")
+            if math.isnan(upper_bound):
+                raise ValueError("upper_bound must not be NaN.")
+            if lower_bound > upper_bound:
+                raise ValueError("lower_bound must be <= upper_bound.")
+            return
+
         for name, bound in (
             ("lower_bound", lower_bound),
             ("upper_bound", upper_bound),

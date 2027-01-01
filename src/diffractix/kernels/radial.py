@@ -18,7 +18,6 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from scipy.special import jn_zeros, jv
 
 from diffractix.backend import xp
 from diffractix.kernels.fresnel import _outgoing_sqrt, _real_mask, _safe_denom, bare_fresnel_cartesian
@@ -44,6 +43,8 @@ def _qdht_tables(order: int, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
     if n < 1:
         raise ValueError(f"QDHT sample count n must be >= 1, got {n}.")
 
+    from scipy.special import jn_zeros, jv  # SciPy is optional: import it where it is used.
+
     zeros = jn_zeros(m_abs, n + 1)
     alpha = zeros[:n]
     s_max = float(zeros[n])
@@ -67,6 +68,8 @@ def _leggauss_cached(n: int) -> tuple[np.ndarray, np.ndarray]:
 
 def _bessel_j_table(orders: Sequence[int], x: Any) -> np.ndarray:
     """Evaluate exact integer-order ``J_k(x)`` on concrete radial node product ``x``."""
+    from scipy.special import jv
+
     x_np = np.asarray(x, dtype=np.float64)
     return np.stack([jv(int(k), x_np) for k in orders], axis=0)
 
@@ -195,6 +198,8 @@ def propagate_radial_vector_qdht(
     else:
         r_z_arr = xp.asarray(r_z, dtype=xp.float64)
 
+    from scipy.special import jv
+
     r_z_np = np.asarray(r_z_arr, dtype=np.float64)
     nu_1_np = alpha_1 / r_max_f
     j0_mat = xp.asarray(jv(0, np.outer(r_z_np, nu_1_np)), dtype=xp.float64)
@@ -242,6 +247,8 @@ def propagate_radial_gl(
     r_out: Any | None = None,
 ) -> tuple[Any, Any]:
     """Propagate an order-``m`` radial field via 1D Gauss-Legendre Hankel quadrature."""
+    from scipy.special import jv
+
     m = int(order)
     m_abs = abs(m)
     sign = _neg_order_sign(m)

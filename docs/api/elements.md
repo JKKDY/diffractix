@@ -54,6 +54,10 @@ Use these elements directly in a [System](system.md). To define your own, see [C
     options:
       heading_level: 3
 
+::: diffractix.DiffractionOrder
+    options:
+      heading_level: 3
+
 ::: diffractix.Plane
     options:
       heading_level: 3

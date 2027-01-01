@@ -139,3 +139,57 @@ def test_native_iteration_limit_is_reported_as_unsuccessful_result():
     assert "iteration" in result.message.lower()
     assert np.all(np.isfinite(result.x))
     assert np.isfinite(result.cost)
+
+
+def _lens_and_ray(**bounds):
+    from diffractix import Plane, Ray, Solver, System, ThinLens
+
+    lens = ThinLens(f=0.2).variable(**bounds)
+    detector = Plane(label="detector")
+    system = System(source=Ray(x=0.01, wavelength=1e-6))
+    system.add(lens, z=0.1).add(detector, z=0.2)
+    simulation = system.build()
+    return Solver(simulation), lens, simulation.symbolic[detector].after
+
+
+@pytest.mark.nlopt
+def test_nlopt_reports_a_requirement_that_cannot_be_met_as_a_failed_solve():
+    pytest.importorskip("nlopt")
+    solver, lens, after = _lens_and_ray(f=(0.05, 0.5))
+    solver.require(after.x >= 1.0)  # the lens reaches a few centimetres at most
+    solver.target(after.x)
+
+    solution = solver.solve(optimizer="nlopt")
+
+    assert not solution.success and not solution.feasible
+    assert "NLopt" in solution.message
+    assert 0.05 <= solution.value(lens.f) <= 0.5
+
+
+@pytest.mark.nlopt
+def test_nlopt_reports_a_search_into_non_finite_values_as_a_failed_solve():
+    pytest.importorskip("nlopt")
+    from diffractix.backend import xp
+
+    solver, lens, after = _lens_and_ray()
+    # The target drives the search past the point where the logarithm exists.
+    solver.target(value=lambda result: xp.log(result[lens].after.dx + 0.06), target=-50.0)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        solution = solver.solve(optimizer="nlopt")
+
+    assert not solution.success
+    assert "non-finite" in solution.message
+    assert np.isfinite(solution.cost) and np.isfinite(solution.value(lens.f))
+
+
+@pytest.mark.nlopt
+def test_nlopt_still_raises_for_a_non_finite_starting_point():
+    pytest.importorskip("nlopt")
+    from diffractix.backend import xp
+
+    solver, lens, after = _lens_and_ray()
+    solver.target(value=lambda result: xp.log(result[lens].after.dx - 1.0), target=0.0)
+
+    with np.errstate(invalid="ignore"), pytest.raises(ValueError, match="non-finite"):
+        solver.solve(optimizer="nlopt")

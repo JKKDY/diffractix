@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+import math
 from numbers import Real
 
 import numpy as np
@@ -24,8 +25,8 @@ from .program import (
     Program
 )
 
-from .errors import UnresolvedInputError, UnsupportedNodeError
-from .graph_utils import walk_ast
+from .errors import ASTCycleError, UnresolvedInputError, UnsupportedNodeError
+from .graph_utils import describe_node
 
 def compile_graph(roots: Sequence[Node], bindings: Mapping = {}) -> Program:
     """Compile expression graphs into an optimized executable program."""
@@ -41,70 +42,119 @@ def optimize(program: Program) -> Program:
 
 def precompile(roots: Sequence[Node], bindings: Mapping = {}) -> Program:
     """Translate expression graphs into an unoptimized program."""
-    parameter_indices = {}
-    runtime_symbols = {}
-    instructions = []
-    compiled: dict[int, Operand] = {} # cache for each compiled node
+    parameter_indices: dict[int, int] = {}
+    runtime_symbols: dict[object, int] = {}
+    instructions: list[UnaryInstruction | BinaryInstruction] = []
+    compiled: dict[int, Operand] = {}
+    active: set[int] = set()
 
-    for node in walk_ast(roots, bindings):
-        if isinstance(node, Parameter):
-            node._validate_bounds(node.lower_bound, node.upper_bound)
-            if isinstance(node.value, bool) or not isinstance(node.value, Real):
-                raise TypeError(f"Parameter {node.full_name!r} must have a real scalar value.")
-            if np.isnan(node.value) or not node.lower_bound <= node.value <= node.upper_bound:
-                raise ValueError(f"Parameter {node.full_name!r} has a value outside its bounds or NaN.")
-            if node.is_variable and id(node) not in parameter_indices:
-                parameter_indices[id(node)] = len(parameter_indices)
+    for root in roots:
+        if not isinstance(root, Node):
+            raise TypeError(f"AST root must be a Node, got {type(root).__name__}.")
+        if id(root) in compiled:
+            continue
 
-        elif isinstance(node, Symbol) and node.key not in bindings:
-            if node.key not in runtime_symbols:
-                runtime_symbols[node.key] = len(runtime_symbols)
+        stack: list[Node | None] = [root]
+        while stack:
+            node = stack.pop()
+            if node is None:
+                node = stack.pop()
+                node_id = id(node)
+                active.remove(node_id)
+                if isinstance(node, BinaryOp):
+                    dst = len(instructions)
+                    instructions.append(
+                        BinaryInstruction(node.op, dst, compiled[id(node.left)], compiled[id(node.right)])
+                    )
+                    compiled[node_id] = Register(dst)
+                elif isinstance(node, UnaryOp):
+                    dst = len(instructions)
+                    instructions.append(UnaryInstruction(node.op, dst, compiled[id(node.operand)]))
+                    compiled[node_id] = Register(dst)
+                elif isinstance(node, InputNode):
+                    compiled[node_id] = compiled[id(node.node)]
+                else:
+                    compiled[node_id] = compiled[id(bindings[node.key])]
+                continue
 
-    def compile_node(node: Node) -> Operand:
-        node_id = id(node)
+            node_id = id(node)
+            if node_id in active:
+                raise ASTCycleError(f"Cycle detected at {describe_node(node)}.")
+            if node_id in compiled:
+                continue
 
-        if node_id in compiled:
-            return compiled[node_id]
-
-        if isinstance(node, Literal):
-            operand = Constant(node.value)
-
-        elif isinstance(node, Parameter):
-            operand = Input(parameter_indices[node_id]) if node.is_variable else Constant(node.value)
-
-        elif isinstance(node, Symbol):
-            if node.key in bindings:
-                value = bindings[node.key]
-                operand = compile_node(value) if isinstance(value, Node) else Constant(value)
+            if isinstance(node, BinaryOp):
+                active.add(node_id)
+                stack.append(node)
+                stack.append(None)
+                stack.append(node.right)
+                stack.append(node.left)
+            elif isinstance(node, Literal):
+                compiled[node_id] = Constant(node.value)
+            elif isinstance(node, Parameter):
+                node._validate_bounds(node.lower_bound, node.upper_bound)
+                value = node.value
+                if type(value) is not float and type(value) is not int:
+                    if isinstance(value, bool) or not isinstance(value, Real):
+                        raise TypeError(f"Parameter {node.full_name!r} must have a real scalar value.")
+                if math.isnan(value) or not node.lower_bound <= value <= node.upper_bound:
+                    raise ValueError(f"Parameter {node.full_name!r} has a value outside its bounds or NaN.")
+                if node.is_variable:
+                    index = len(parameter_indices)
+                    parameter_indices[node_id] = index
+                    compiled[node_id] = Input(index)
+                else:
+                    compiled[node_id] = Constant(value)
+            elif isinstance(node, InputNode):
+                if node.node is None:
+                    raise UnresolvedInputError("Encountered an empty InputNode.")
+                active.add(node_id)
+                stack.append(node)
+                stack.append(None)
+                stack.append(node.node)
+            elif isinstance(node, UnaryOp):
+                active.add(node_id)
+                stack.append(node)
+                stack.append(None)
+                stack.append(node.operand)
+            elif isinstance(node, Symbol):
+                key = node.key
+                if key in bindings:
+                    value = bindings[key]
+                    if isinstance(value, Node):
+                        active.add(node_id)
+                        stack.append(node)
+                        stack.append(None)
+                        stack.append(value)
+                    else:
+                        compiled[node_id] = Constant(value)
+                else:
+                    sym_index = runtime_symbols.get(key)
+                    if sym_index is None:
+                        sym_index = len(runtime_symbols)
+                        runtime_symbols[key] = sym_index
+                    compiled[node_id] = Input(-1 - sym_index)
             else:
-                index = len(parameter_indices) + runtime_symbols[node.key]
-                operand = Input(index)
+                raise UnsupportedNodeError(f"Unsupported AST node type: {type(node).__name__}")
 
-        elif isinstance(node, InputNode):
-            if node.node is None:
-                raise UnresolvedInputError("Encountered an empty InputNode.")
-            operand = compile_node(node.node)
+    if runtime_symbols:
+        parameter_count = len(parameter_indices)
+        symbol_inputs = tuple(Input(parameter_count + i) for i in range(len(runtime_symbols)))
 
-        elif isinstance(node, UnaryOp):
-            src = compile_node(node.operand)
-            dst = len(instructions)
-            instructions.append(UnaryInstruction(node.op, dst, src))
-            operand = Register(dst)
+        def resolve_operand(operand: Operand) -> Operand:
+            if isinstance(operand, Input) and operand.index < 0:
+                return symbol_inputs[-1 - operand.index]
+            return operand
 
-        elif isinstance(node, BinaryOp):
-            left = compile_node(node.left)
-            right = compile_node(node.right)
-            dst = len(instructions)
-            instructions.append(BinaryInstruction(node.op, dst, left, right))
-            operand = Register(dst)
-
-        else:
-            raise UnsupportedNodeError(f"Unsupported AST node type: {type(node).__name__}")
-
-        compiled[node_id] = operand
-        return operand
-    
-    outputs = tuple(compile_node(root) for root in roots)
+        instructions = [
+            UnaryInstruction(inst.op, inst.dst, resolve_operand(inst.src))
+            if isinstance(inst, UnaryInstruction)
+            else BinaryInstruction(inst.op, inst.dst, resolve_operand(inst.left), resolve_operand(inst.right))
+            for inst in instructions
+        ]
+        outputs = tuple(resolve_operand(compiled[id(root)]) for root in roots)
+    else:
+        outputs = tuple(compiled[id(root)] for root in roots)
 
     return Program(
         parameter_indices=parameter_indices,
@@ -140,13 +190,17 @@ def _operand_key(operand: Operand):
         return type(operand), operand.index
 
     value = operand.value
+    value_type = type(value)
 
-    if type(value) not in (bool, int, float, complex):
+    if value_type is float:
+        return (Constant, float, repr(value)) if math.isfinite(value) else None
+    if value_type is int or value_type is bool:
+        return Constant, value_type, repr(value)
+    if value_type is complex:
+        if math.isfinite(value.real) and math.isfinite(value.imag):
+            return Constant, complex, repr(value)
         return None
-    if isinstance(value, (float, complex)) and not np.isfinite(value):
-        return None
-
-    return Constant, type(value), repr(value)
+    return None
 
 def _rewrite_instruction(instruction, destination, operands):
     if isinstance(instruction, UnaryInstruction):
@@ -170,7 +224,7 @@ def _fold_constants_and_cse(program: Program) -> Program:
         if comparable and all(isinstance(operand, Constant) for operand in operands):
             try:
                 value = instruction.op.func(*(operand.value for operand in operands))
-                if np.ndim(value) == 0:
+                if type(value) not in (bool, int, float, complex) and np.ndim(value) == 0:
                     # Backend functions return NumPy or JAX scalars; keys need Python numbers.
                     value = np.asarray(value).item()
                 constant = Constant(value)

@@ -37,9 +37,10 @@ class Telescope(CompositeElement):
     Examples
     --------
     >>> from diffractix import Ray, System, Telescope
-    >>> from diffractix.units import mm
-    >>> system = System(Telescope(f1=50 * mm, f2=100 * mm), source=Ray(x=1 * mm, theta=0))
-    >>> round(float(system.build().run().final.x) / mm, 9)
+    >>> from diffractix.units import mm, nm
+    >>> ray = Ray.from_angle(x=1 * mm, wavelength=1064 * nm)
+    >>> system = System(Telescope(f1=50 * mm, f2=100 * mm), source=ray)
+    >>> round(float(system.build().run().final.x) / mm, 2)
     -2.0
     """
 
