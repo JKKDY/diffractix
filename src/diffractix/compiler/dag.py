@@ -9,6 +9,8 @@ import numpy as np
 
 from diffractix.compiler.compile import (
     _register_ir_node_roots,
+    _split_result_constraints,
+    assemble_polychromatic_simulation,
     partition_by_family,
 )
 from diffractix.compiler.context import CompileContext
@@ -39,7 +41,7 @@ from diffractix.elements.beam_splitter import BeamSplitter, Port
 from diffractix.elements.element import OpticalElement
 from diffractix.elements.space import Space
 from diffractix.geometry.frame import Frame, _extract_euler_np
-from diffractix.graph import Node, Parameter, compile_graph, walk_ast
+from diffractix.graph import Literal, Node, Parameter, compile_graph, walk_ast
 from diffractix.simulation.info import CompiledStage, SimulationInput
 from diffractix.simulation.result import SimulationResultTracer
 from diffractix.simulation.simulation import Simulation
@@ -51,6 +53,7 @@ from diffractix.states.state import OpticalState
 from diffractix.system.errors import SystemValidationError
 from diffractix.system.info import ElementData, ParameterData, Placement
 from diffractix.system.segment import Connection, Segment, SourceNode
+from diffractix.system.symbols import WAVELENGTH
 
 
 def _resolve_initial_family(source: OpticalState, model: Family | None) -> Family:
@@ -348,6 +351,87 @@ def _compile_linear_chain(
     return compiled, out_family
 
 
+def _compile_polychromatic_graph_system(
+    system: Any,
+    *,
+    model: Family | None = None,
+    escalate: bool = False,
+    record: Any = "all",
+) -> Simulation:
+    from diffractix.states.polychromatic import Polychromatic
+
+    if not isinstance(system.sources[0].state, Polychromatic):
+        raise SystemValidationError([
+            "When a graph System contains a Polychromatic source, the primary source (sources[0]) "
+            "must be Polychromatic."
+        ])
+    for src in system.sources:
+        if isinstance(src.state, Polychromatic):
+            continue
+        wl_attr = getattr(src.state, "wavelength", None)
+        wl_node = wl_attr.node if hasattr(wl_attr, "node") else wl_attr
+        if wl_node is not None:
+            raise SystemValidationError([
+                f"Graph source '{src.label or type(src.state).__name__}' is monochromatic with a "
+                "defined wavelength; all wavelength-bearing sources in a polychromatic graph System "
+                "must be Polychromatic with matching wavelengths and weights."
+            ])
+
+    poly_sources = [src for src in system.sources if isinstance(src.state, Polychromatic)]
+    ref_poly = poly_sources[0].state
+    assert isinstance(ref_poly, Polychromatic)
+    for src in poly_sources[1:]:
+        other = src.state
+        assert isinstance(other, Polychromatic)
+        if len(other.wavelengths) != len(ref_poly.wavelengths) or not (
+            np.allclose(other.wavelengths, ref_poly.wavelengths, rtol=1e-12, atol=1e-18)
+            and np.allclose(other.weights, ref_poly.weights, rtol=1e-12, atol=1e-15)
+        ):
+            raise SystemValidationError([
+                "All Polychromatic sources in a graph System must share the same wavelengths and weights."
+            ])
+
+    non_result_constraints, result_callables = _split_result_constraints(system._constraints)
+    channel_sims: list[Simulation] = []
+    for ch_idx, wl_i in enumerate(ref_poly.wavelengths):
+        ch_sys = object.__new__(type(system))
+        ch_sys.__dict__.update(system.__dict__)
+        src_map: dict[int, SourceNode] = {}
+        new_sources: list[SourceNode] = []
+        for src in system.sources:
+            if isinstance(src.state, Polychromatic):
+                new_src = replace(src, state=src.state.states[ch_idx])
+            else:
+                new_src = src
+            src_map[id(src)] = new_src
+            new_sources.append(new_src)
+        ch_sys._sources = new_sources
+        ch_sys._inputs = [s.state for s in new_sources]
+        ch_sys._connections = [
+            replace(
+                conn,
+                src=src_map.get(id(conn.src), conn.src),
+                dst=src_map.get(id(conn.dst), conn.dst),
+            )
+            for conn in system.connections
+        ]
+        ch_sys._constraints = list(non_result_constraints)
+        ch_bindings = dict(system._bindings)
+        if any(WAVELENGTH.key in s.state.bindings for s in new_sources):
+            ch_bindings.pop(WAVELENGTH.key, None)
+        else:
+            ch_bindings[WAVELENGTH.key] = Literal(wl_i)
+        ch_sys._bindings = ch_bindings
+        channel_sims.append(compile_graph_system(ch_sys, model=model, escalate=escalate, record=record))
+
+    return assemble_polychromatic_simulation(
+        tuple(channel_sims),
+        ref_poly,
+        extra_constraints=result_callables,
+        bindings=system._bindings,
+    )
+
+
 def compile_graph_system(
     system: Any,
     *,
@@ -356,10 +440,19 @@ def compile_graph_system(
     record: Any = "all",
 ) -> Simulation:
     """Validate, 3D-pose-solve, and compile a multi-source / multi-branch graph ``System``."""
+    from diffractix.states.polychromatic import Polychromatic
+
     if not system.sources:
         raise SystemValidationError([
             "Graph System requires at least one source added via system.add_source(...)."
         ])
+    if any(isinstance(src.state, Polychromatic) for src in system.sources):
+        return _compile_polychromatic_graph_system(
+            system,
+            model=model,
+            escalate=escalate,
+            record=record,
+        )
 
     record_mode, record_ids = _normalize_record_mode(record)
 

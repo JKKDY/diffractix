@@ -77,3 +77,13 @@ Use these elements directly in a [System](system.md). To define your own, see [C
 ::: diffractix.ABCD
     options:
       heading_level: 3
+
+## Chromatic dispersion
+
+::: diffractix.sellmeier
+    options:
+      heading_level: 3
+
+::: diffractix.cauchy
+    options:
+      heading_level: 3

@@ -81,6 +81,7 @@ class Simulation:
         bindings: Mapping[Any, Any] | None = None,
         probe_frames: Sequence[tuple[Frame, FrameSlots, Frame, FrameSlots, ElementData]] = (),
         dag_runner: Any = None,
+        polychromatic_runner: Any = None,
     ):
         self.element_data = tuple(element_data)
         self.parameter_data = tuple(parameter_data)
@@ -92,6 +93,7 @@ class Simulation:
         self._optical_inputs = tuple(optical_inputs)
         self._probe_frames = tuple(probe_frames)
         self._dag_runner = dag_runner
+        self._polychromatic_runner = polychromatic_runner
         self.bindings = MappingProxyType(dict(bindings) if bindings is not None else {})
 
         self._execution_cache: dict[Any, Any] = {}
@@ -139,6 +141,12 @@ class Simulation:
 
     def run(self, theta=None) -> SimulationResult:
         """Evaluate ``optics_program(theta)`` once and execute all compiled stages."""
+        if self._polychromatic_runner is not None:
+            if theta is None:
+                theta = self._initial_values
+            elif isinstance(theta, InitialValues):
+                theta = theta.values
+            return self._polychromatic_runner(theta)
         if self._dag_runner is None and len(self._optical_inputs) != 1:
             raise ValueError("Simulation.run() requires exactly one source.")
         if theta is None:

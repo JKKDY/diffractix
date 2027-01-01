@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Literal as TypingLiteral
 
 import numpy as np
@@ -17,13 +18,15 @@ from diffractix.compiler.ir import (
     IRNode,
     IRSegment,
 )
-from diffractix.graph import InputNode, Parameter, compile_graph, walk_ast
+from diffractix.graph import InputNode, Literal, Parameter, Program, compile_graph, fuse, optimize, remap_parameters, remap_runtime_symbols, walk_ast
 from diffractix.simulation.info import CompiledStage, SimulationInput
-from diffractix.simulation.result import SimulationResultTracer
+from diffractix.simulation.result import ProbeRecord, SimulationResult, SimulationResultTracer
 from diffractix.simulation.simulation import Simulation
 from diffractix.states.family import Family
+from diffractix.states.protocols import Diagnostics
 from diffractix.system.errors import SystemValidationError
 from diffractix.system.info import ParameterData
+from diffractix.system.symbols import WAVELENGTH
 
 
 def build_atomic_ir(resolved: ResolvedSystem) -> tuple[AtomicNode, ...]:
@@ -315,6 +318,346 @@ def lower_to_simulation(
     )
 
 
+def _is_result_callable_constraint(item: Any) -> bool:
+    from diffractix.solver.constraint import Constraint
+    from diffractix.solver.utils import callable_arity
+
+    return isinstance(item, Constraint) and callable(item.quantity) and callable_arity(item.quantity) == 1
+
+
+def _split_result_constraints(constraints: Iterable[Any]) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    non_result: list[Any] = []
+    result_callables: list[Any] = []
+    for item in constraints:
+        if _is_result_callable_constraint(item):
+            result_callables.append(item)
+        else:
+            non_result.append(item)
+    return tuple(non_result), tuple(result_callables)
+
+
+def _program_output_keys(prog: Program) -> tuple[Any, ...]:
+    from diffractix.graph import Constant, Input, Register, UnaryInstruction
+
+    reg_keys: dict[int, Any] = {}
+
+    def read_key(op: Any) -> Any:
+        if isinstance(op, Input):
+            return ("in", op.index)
+        if isinstance(op, Constant):
+            val = op.value
+            if isinstance(val, np.ndarray):
+                return ("arr", val.dtype.str, val.shape, val.tobytes())
+            return ("const", type(val).__name__, repr(val))
+        if isinstance(op, Register):
+            return reg_keys[op.index]
+        return ("other", repr(op))
+
+    for inst in prog._instructions:
+        if isinstance(inst, UnaryInstruction):
+            reg_keys[inst.dst] = (inst.op, read_key(inst.src))
+        else:
+            reg_keys[inst.dst] = (inst.op, read_key(inst.left), read_key(inst.right))
+
+    return tuple(read_key(out) for out in prog._outputs)
+
+
+def _merge_channel_diagnostics(
+    diags: list[Diagnostics | None],
+    xp: Any,
+) -> Diagnostics | None:
+    non_null = [d for d in diags if d is not None]
+    if not non_null:
+        return None
+    merged_metrics: dict[str, Any] = {}
+    if any(d.metrics for d in non_null):
+        for key in {k for d in non_null for k in d.metrics}:
+            vals = [d.metrics[key] for d in non_null if key in d.metrics]
+            if len(vals) == 1:
+                merged_metrics[key] = vals[0]
+            elif key == "near_critical":
+                acc = vals[0]
+                for v in vals[1:]:
+                    if hasattr(acc, "shape") or hasattr(v, "shape"):
+                        acc = xp.logical_or(acc, v)
+                    else:
+                        acc = bool(acc or v)
+                merged_metrics[key] = acc
+            elif key in ("tir_fraction", "eta_loss"):
+                acc = vals[0]
+                for v in vals[1:]:
+                    acc = xp.maximum(acc, v)
+                merged_metrics[key] = acc
+            elif key in ("mu_t", "mu_g"):
+                acc = vals[0]
+                for v in vals[1:]:
+                    acc = xp.minimum(acc, v)
+                merged_metrics[key] = acc
+            else:
+                merged_metrics[key] = vals[0]
+        merged_metrics["by_wavelength"] = tuple(
+            {} if d is None else dict(d.metrics) for d in diags
+        )
+    return Diagnostics(
+        method=non_null[0].method,
+        approximations=tuple(dict.fromkeys(a for d in non_null for a in d.approximations)),
+        valid=all(d.valid for d in non_null),
+        grad_valid=all(d.grad_valid for d in non_null),
+        warnings=tuple(dict.fromkeys(w for d in non_null for w in d.warnings)),
+        metrics=MappingProxyType(merged_metrics),
+    )
+
+
+def assemble_polychromatic_simulation(
+    channel_sims: tuple[Simulation, ...],
+    poly_source: Any,
+    *,
+    extra_constraints: tuple[Any, ...] = (),
+    bindings: dict[Any, Any] | None = None,
+) -> Simulation:
+    """Combine per-wavelength sub-``Simulation``s into a single polychromatic ``Simulation``."""
+    from diffractix.backend import xp
+    from diffractix.solver.constraint import Constraint, prepare_constraints
+    from diffractix.states.polychromatic import Polychromatic
+
+    if not channel_sims:
+        raise ValueError("assemble_polychromatic_simulation requires at least one channel simulation.")
+
+    n_probes = len(channel_sims[0]._probe_frames)
+    for idx, ch_sim in enumerate(channel_sims[1:], start=1):
+        if len(ch_sim._probe_frames) != n_probes:
+            raise SystemValidationError([
+                f"Polychromatic channel {idx} produced {len(ch_sim._probe_frames)} recorded "
+                f"stages, expected {n_probes}."
+            ])
+
+    union_params: list[ParameterData] = []
+    pid_to_union_idx: dict[int, int] = {}
+    for ch_sim in channel_sims:
+        for pdata in ch_sim.parameter_data:
+            if pdata.parameter_id not in pid_to_union_idx:
+                idx = len(union_params)
+                pid_to_union_idx[pdata.parameter_id] = idx
+                union_params.append(replace(pdata, parameter_index=idx))
+    parameter_data = tuple(union_params)
+    gather_indices = tuple(
+        np.array([pid_to_union_idx[p.parameter_id] for p in ch_sim.parameter_data], dtype=int)
+        for ch_sim in channel_sims
+    )
+
+    optics_program = Program(
+        parameter_indices=dict(pid_to_union_idx),
+        runtime_symbols={},
+        _instructions=(),
+        _outputs=(),
+        _register_count=0,
+    )
+
+    element_data = channel_sims[0].element_data
+    probe_frames = channel_sims[0]._probe_frames
+    wavelengths = poly_source.wavelengths
+    weights = poly_source.weights
+    poly_initial = Polychromatic._from_numerical_states(
+        tuple(ch._optical_inputs[0].initial_state for ch in channel_sims),
+        wavelengths=wavelengths,
+        weights=weights,
+        label=poly_source.label,
+        coherence_id=poly_source.coherence_id,
+    )
+    sim_input = SimulationInput(
+        source_state=poly_source,
+        slots={},
+        initial_state=poly_initial,
+    )
+
+    tracer = SimulationResultTracer(element_data, poly_initial)
+    extra_program, extra_descriptors, extra_callables = prepare_constraints(
+        extra_constraints,
+        tracer=tracer,
+        bindings={} if bindings is None else bindings,
+    )
+    if not extra_program.parameter_indices.keys() <= pid_to_union_idx.keys():
+        raise ValueError("Constraints reference variable Parameters outside the optical model.")
+
+    # Collect and deduplicate graph constraints across channels, plus extra result constraints.
+    union_runtime_symbols: dict[Any, int] = {}
+    for ch_sim in channel_sims:
+        for key in ch_sim._constraint_program.runtime_symbols:
+            if key not in union_runtime_symbols:
+                union_runtime_symbols[key] = len(union_runtime_symbols)
+    for key in extra_program.runtime_symbols:
+        if key not in union_runtime_symbols:
+            union_runtime_symbols[key] = len(union_runtime_symbols)
+
+    kept_programs: list[Program] = []
+    kept_descriptors: list[Any] = []
+    seen_constraints: set[tuple[Any, ...]] = set()
+    pos_counter = 0
+
+    for ch_sim in channel_sims:
+        c_prog = remap_parameters(ch_sim._constraint_program, pid_to_union_idx)
+        c_prog = remap_runtime_symbols(c_prog, union_runtime_symbols)
+        out_keys = _program_output_keys(c_prog)
+        kept_outs = []
+        for out_op, out_key, desc in zip(
+            c_prog._outputs, out_keys, ch_sim._constraint_descriptors, strict=True
+        ):
+            sig = (desc.lower_bound, desc.upper_bound, desc.label, desc.description, out_key)
+            if sig in seen_constraints:
+                continue
+            seen_constraints.add(sig)
+            kept_outs.append(out_op)
+            kept_descriptors.append(replace(desc, position=pos_counter))
+            pos_counter += 1
+        if kept_outs:
+            kept_programs.append(replace(c_prog, _outputs=tuple(kept_outs)))
+
+    remapped_extra = remap_runtime_symbols(
+        remap_parameters(extra_program, pid_to_union_idx),
+        union_runtime_symbols,
+    )
+    if remapped_extra._outputs or not kept_programs:
+        kept_programs.append(remapped_extra)
+        for desc in extra_descriptors:
+            kept_descriptors.append(replace(desc, position=pos_counter))
+            pos_counter += 1
+
+    constraint_program = optimize(fuse(*kept_programs))
+
+    callable_constraints: list[tuple[int, Constraint]] = []
+    for ch_idx, ch_sim in enumerate(channel_sims):
+        for _, ch_c in ch_sim._callable_constraints:
+            wrapped = Constraint(
+                lambda view, fn=ch_c.quantity, idx=ch_idx: fn(view.by_wavelength[idx]),
+                lower_bound=ch_c.lower_bound,
+                upper_bound=ch_c.upper_bound,
+                label=ch_c.label,
+            )
+            callable_constraints.append((pos_counter, wrapped))
+            pos_counter += 1
+    for _, ex_c in extra_callables:
+        callable_constraints.append((pos_counter, ex_c))
+        pos_counter += 1
+
+    def run_polychromatic(theta: Any) -> SimulationResult:
+        theta_arr = theta if hasattr(theta, "shape") else xp.asarray(theta)
+        if xp.ndim(theta_arr) != 1 or len(theta_arr) != len(parameter_data):
+            raise ValueError(
+                f"Expected a 1D parameter vector of length {len(parameter_data)}, "
+                f"got shape {getattr(theta_arr, 'shape', np.shape(theta_arr))}."
+            )
+        channel_results = tuple(
+            ch_sim.run(theta_arr[idx])
+            for ch_sim, idx in zip(channel_sims, gather_indices, strict=True)
+        )
+        poly_src = Polychromatic._from_numerical_states(
+            tuple(r.source for r in channel_results),
+            wavelengths=wavelengths,
+            weights=weights,
+            label=poly_source.label,
+            coherence_id=poly_source.coherence_id,
+        )
+        poly_fin = Polychromatic._from_numerical_states(
+            tuple(r.final for r in channel_results),
+            wavelengths=wavelengths,
+            weights=weights,
+            label=poly_source.label,
+            coherence_id=poly_source.coherence_id,
+        )
+        probe_records: list[ProbeRecord] = []
+        for p_idx in range(n_probes):
+            rec0 = channel_results[0]._probe_records[p_idx]
+            before_poly = Polychromatic._from_numerical_states(
+                tuple(r._probe_records[p_idx].before for r in channel_results),
+                wavelengths=wavelengths,
+                weights=weights,
+            )
+            after_poly = Polychromatic._from_numerical_states(
+                tuple(r._probe_records[p_idx].after for r in channel_results),
+                wavelengths=wavelengths,
+                weights=weights,
+            )
+            diags = [r._probe_records[p_idx].diagnostics for r in channel_results]
+            merged_diag = _merge_channel_diagnostics(diags, xp)
+            probe_records.append(
+                ProbeRecord(
+                    before=before_poly,
+                    after=after_poly,
+                    frame=rec0.frame,
+                    frame_out=rec0.frame_out,
+                    diagnostics=merged_diag,
+                    element_data=rec0.element_data,
+                )
+            )
+
+        final_recorded = bool(probe_records) and all(
+            r._probe_records[-1].after is r.final for r in channel_results
+        )
+        if final_recorded:
+            poly_fin = probe_records[-1].after
+        states = [poly_src, *(rec.after for rec in probe_records)]
+        if not final_recorded:
+            states.append(poly_fin)
+
+        return SimulationResult(
+            theta=theta_arr,
+            parameter_data=parameter_data,
+            element_data=element_data,
+            optical_values=channel_results[0]._optical_values,
+            source=poly_src,
+            final=poly_fin,
+            states=tuple(states),
+            probe_records=tuple(probe_records),
+            by_wavelength=channel_results,
+            wavelengths=wavelengths,
+        )
+
+    return Simulation(
+        element_data=element_data,
+        parameter_data=parameter_data,
+        callable_constraints=tuple(callable_constraints),
+        constraint_descriptors=tuple(kept_descriptors),
+        constraint_program=constraint_program,
+        optics_program=optics_program,
+        stages=(),
+        optical_inputs=(sim_input,),
+        bindings=bindings,
+        probe_frames=probe_frames,
+        polychromatic_runner=run_polychromatic,
+    )
+
+
+def _compile_polychromatic_system(
+    system: Any,
+    poly_source: Any,
+    *,
+    model: Family | None,
+    escalate: bool,
+    record: TypingLiteral["all", "probes", "final"] | Iterable[Any],
+) -> Simulation:
+    non_result_constraints, result_callables = _split_result_constraints(system._constraints)
+    channel_sims: list[Simulation] = []
+    for st_i, wl_i in zip(poly_source.states, poly_source.wavelengths, strict=True):
+        ch_sys = object.__new__(type(system))
+        ch_sys.__dict__.update(system.__dict__)
+        ch_sys._inputs = [st_i]
+        ch_sys._constraints = list(non_result_constraints)
+        ch_bindings = dict(system._bindings)
+        if WAVELENGTH.key in st_i.bindings:
+            ch_bindings.pop(WAVELENGTH.key, None)
+        else:
+            ch_bindings[WAVELENGTH.key] = Literal(wl_i)
+        ch_sys._bindings = ch_bindings
+        channel_sims.append(compile_system(ch_sys, model=model, escalate=escalate, record=record))
+
+    return assemble_polychromatic_simulation(
+        tuple(channel_sims),
+        poly_source,
+        extra_constraints=result_callables,
+        bindings=system._bindings,
+    )
+
+
 def compile_system(
     system: Any,
     *,
@@ -323,6 +666,16 @@ def compile_system(
     record: TypingLiteral["all", "probes", "final"] | Iterable[Any] = "all",
 ) -> Simulation:
     """Compile a declarative ``System`` into a physics-agnostic ``Simulation``."""
+    from diffractix.states.polychromatic import Polychromatic
+
+    if system._inputs and isinstance(system._inputs[0], Polychromatic):
+        return _compile_polychromatic_system(
+            system,
+            system._inputs[0],
+            model=model,
+            escalate=escalate,
+            record=record,
+        )
     resolved = flatten_and_resolve(system, record=record)
     ctx = CompileContext(bindings=resolved.bindings, ambient_n=resolved.ambient_n)
     nodes = build_atomic_ir(resolved)

@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Complex, Real
 from typing import Any, ClassVar, Literal
 
 import numpy as np
 
 from diffractix.backend import grad, hessian, xp
 from diffractix.core.base import OpticalBase
-from diffractix.graph import InputNode, Node
+from diffractix.graph import ComplexParameter, InputNode, Node
+from diffractix.kernels.rays import _implicit_polish_2, _stop_gradient
+from diffractix.kernels.zernike import (
+    _radial_poly_coeffs,
+    validate_zernike_nm,
+    zernike_modes_and_grad,
+    zernike_norm,
+)
 
 from .frame import _numerical_type
 from .symmetry import Symmetry
@@ -588,4 +598,228 @@ class Asphere(Surface):
         r2 = x * x + y * y
         radicand = 1.0 - (1.0 + surface.kappa) * surface.c * surface.c * r2
         valid = (t >= 0.0) & (radicand >= 0.0) & (xp.abs(f_final) < 1e-7) & (xp.abs(ft_final) > 1e-12)
+        return SurfaceHit(t=t, x=x, y=y, valid=valid)
+
+
+def _zernike_sag_and_grad(x, y, c, kappa, radius, modes, coeffs, normalized):
+    """Evaluate base conic plus Zernike sag ``h(x, y)`` and Cartesian derivatives ``(hx, hy)``."""
+    r2 = x * x + y * y
+    s = _safe_sqrt(1.0 - (1.0 + kappa) * c * c * r2)
+    sag_conic = (c * r2) / (1.0 + s)
+    s_safe = xp.where(s > 0.0, s, 1.0)
+    slope = xp.where(s > 0.0, c / s_safe, 0.0)
+    hx_conic = x * slope + 0.0 * y
+    hy_conic = y * slope + 0.0 * x
+
+    sag_z, hx_z, hy_z = zernike_modes_and_grad(
+        modes, coeffs, x, y, radius, normalized=normalized
+    )
+    return sag_conic + sag_z, hx_conic + hx_z, hy_conic + hy_z
+
+
+@dataclass(eq=False, kw_only=True, init=False)
+class ZernikeSurface(Surface):
+    """Freeform surface: optional conic ``(c, kappa)`` plus Zernike polynomials on pupil ``radius``."""
+
+    radius: Node
+    coeffs: tuple[Node, ...] = ()
+    modes: tuple[tuple[int, int], ...] = ()
+    c: Node = 0.0
+    kappa: Node = 0.0
+    normalized: bool = True
+
+    def __init__(
+        self,
+        *,
+        radius: Node | float,
+        coeffs: Mapping[tuple[int, int], Any] | Sequence[tuple[int, int, Any]] | Sequence[Any] = (),
+        modes: Sequence[tuple[int, int]] = (),
+        c: Node | float = 0.0,
+        kappa: Node | float = 0.0,
+        normalized: bool = True,
+        label: str | None = None,
+    ) -> None:
+        if isinstance(coeffs, Mapping):
+            if modes:
+                raise ValueError("Pass either a dict for coeffs or separate modes and coeffs, not both.")
+            parsed_modes = tuple(validate_zernike_nm(n, m) for n, m in coeffs.keys())
+            parsed_coeffs: tuple[Any, ...] = tuple(coeffs.values())
+        elif isinstance(coeffs, (tuple, list)):
+            if modes:
+                parsed_modes = tuple(validate_zernike_nm(n, m) for n, m in modes)
+                if len(coeffs) != len(parsed_modes):
+                    raise ValueError(
+                        f"coeffs length ({len(coeffs)}) must match modes length ({len(parsed_modes)})."
+                    )
+                parsed_coeffs = tuple(coeffs)
+            elif len(coeffs) == 0:
+                parsed_modes = ()
+                parsed_coeffs = ()
+            else:
+                mode_list: list[tuple[int, int]] = []
+                coeff_list: list[Any] = []
+                for item in coeffs:
+                    if not isinstance(item, (tuple, list)) or len(item) != 3:
+                        raise TypeError(
+                            "Each item in coeffs must be a (n, m, value) 3-tuple when modes is omitted."
+                        )
+                    n, m, val = item
+                    mode_list.append(validate_zernike_nm(n, m))
+                    coeff_list.append(val)
+                parsed_modes = tuple(mode_list)
+                parsed_coeffs = tuple(coeff_list)
+        else:
+            raise TypeError(
+                f"coeffs must be a dict[(n, m), value] or sequence of (n, m, value), got {type(coeffs).__name__}."
+            )
+
+        if isinstance(radius, (bool, np.bool_)):
+            raise TypeError(f"ZernikeSurface radius must be a positive finite real scalar, got bool ({radius!r}).")
+        if isinstance(radius, ComplexParameter) or (
+            isinstance(radius, (Complex, np.complexfloating)) and not isinstance(radius, (Real, np.floating, np.integer))
+        ):
+            raise TypeError(f"ZernikeSurface radius must be real, got complex ({radius!r}).")
+        if not isinstance(radius, Node):
+            if hasattr(radius, "shape") and getattr(radius, "shape", None) == () and hasattr(radius, "dtype"):
+                r_arr = np.asarray(radius)
+                if r_arr.dtype.kind == "b":
+                    raise TypeError("ZernikeSurface radius must be real, got bool.")
+                if r_arr.dtype.kind == "c":
+                    raise TypeError("ZernikeSurface radius must be real, got complex.")
+                radius_scalar = float(r_arr.item())
+                if not math.isfinite(radius_scalar) or radius_scalar <= 0.0:
+                    raise ValueError(f"ZernikeSurface radius must be finite and positive, got {radius!r}.")
+            elif isinstance(radius, (Real, np.number)):
+                radius_scalar = float(radius)
+                if not math.isfinite(radius_scalar) or radius_scalar <= 0.0:
+                    raise ValueError(f"ZernikeSurface radius must be finite and positive, got {radius!r}.")
+
+        self.modes = parsed_modes
+        self.normalized = bool(normalized)
+        self.radius = radius
+        self.coeffs = parsed_coeffs
+        self.c = c
+        self.kappa = kappa
+        self._init_label(label)
+        self.__post_init__()
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not self._is_num and isinstance(self.radius, InputNode) and self.radius.node is not None:
+            self.require(self.radius > 0)
+
+    @property
+    def is_planar(self) -> bool:
+        return False
+
+    @property
+    def is_paraxial_exact(self) -> bool:
+        return False
+
+    @property
+    def symmetries(self) -> Symmetry:
+        return Symmetry.NONE
+
+    def _sag_and_grad(self, x, y):
+        return _zernike_sag_and_grad(
+            x, y, self.c, self.kappa, self.radius, self.modes, self.coeffs, self.normalized
+        )
+
+    def height(self, x, y):
+        surface = self if self._is_num else self.numeric()
+        sag, _, _ = surface._sag_and_grad(x, y)
+        return sag
+
+    def gradient(self, x, y):
+        """Return exact analytical Cartesian slopes ``(dh/dx, dh/dy)``."""
+        surface = self if self._is_num else self.numeric()
+        _, hx, hy = surface._sag_and_grad(x, y)
+        return hx, hy
+
+    def normal(self, x, y):
+        surface = self if self._is_num else self.numeric()
+        _, hx, hy = surface._sag_and_grad(x, y)
+        inv_norm = 1.0 / xp.sqrt(1.0 + hx * hx + hy * hy)
+        nz = 0.0 * hx + 1.0
+        return xp.stack([-hx * inv_norm, -hy * inv_norm, nz * inv_norm], axis=-1)
+
+    def curvature(self):
+        surface = self if self._is_num else self.numeric()
+        hxx = 1.0 * surface.c
+        hyy = 1.0 * surface.c
+        hxy = 0.0 * surface.c
+        inv_r2 = 1.0 / (surface.radius * surface.radius)
+        for (n, m), coeff in zip(surface.modes, surface.coeffs):
+            if n < 2 or abs(m) not in (0, 2):
+                continue
+            norm = zernike_norm(n, m) if surface.normalized else 1.0
+            if m == 0:
+                c1 = float(_radial_poly_coeffs(n, 0)[-2])
+                d2 = 2.0 * c1 * norm * coeff * inv_r2
+                hxx = hxx + d2
+                hyy = hyy + d2
+            elif m == 2:
+                c0 = float(_radial_poly_coeffs(n, 2)[-1])
+                d2 = 2.0 * c0 * norm * coeff * inv_r2
+                hxx = hxx + d2
+                hyy = hyy - d2
+            else:
+                c0 = float(_radial_poly_coeffs(n, 2)[-1])
+                d2 = 2.0 * c0 * norm * coeff * inv_r2
+                hxy = hxy + d2
+        return xp.stack([xp.stack([hxx, hxy]), xp.stack([hxy, hyy])])
+
+    def intersect(self, origin, direction, *, allow_backward: bool = False) -> SurfaceHit:
+        surface = self if self._is_num else self.numeric()
+        ox = 1.0 * origin[..., 0]
+        oy = 1.0 * origin[..., 1]
+        oz = 1.0 * origin[..., 2]
+        dx = 1.0 * direction[..., 0]
+        dy = 1.0 * direction[..., 1]
+        dz = 1.0 * direction[..., 2]
+
+        ox_p = _stop_gradient(ox)
+        oy_p = _stop_gradient(oy)
+        oz_p = _stop_gradient(oz)
+        dx_p = _stop_gradient(dx)
+        dy_p = _stop_gradient(dy)
+        dz_p = _stop_gradient(dz)
+        c_p = _stop_gradient(surface.c)
+        kappa_p = _stop_gradient(surface.kappa)
+        radius_p = _stop_gradient(surface.radius)
+        coeffs_p = tuple(_stop_gradient(v) for v in surface.coeffs)
+
+        t_p, _ = _solve_conic_raw(c_p, kappa_p, ox_p, oy_p, oz_p, dx_p, dy_p, dz_p)
+        for _ in range(8):
+            xp_cur = ox_p + t_p * dx_p
+            yp_cur = oy_p + t_p * dy_p
+            zp_cur = oz_p + t_p * dz_p
+            sag_p, hx_p, hy_p = _zernike_sag_and_grad(
+                xp_cur, yp_cur, c_p, kappa_p, radius_p, surface.modes, coeffs_p, surface.normalized
+            )
+            f_p = zp_cur - sag_p
+            ft_p = dz_p - hx_p * dx_p - hy_p * dy_p
+            ft_nz = xp.abs(ft_p) > 1e-12
+            ft_safe = xp.where(ft_nz, ft_p, 1.0)
+            t_p = xp.where(ft_nz, t_p - f_p / ft_safe, t_p)
+
+        def _res_ft(t_val, x0, y0, z0, vx, vy, vz):
+            xh = x0 + t_val * vx
+            yh = y0 + t_val * vy
+            zh = z0 + t_val * vz
+            sag, hx, hy = surface._sag_and_grad(xh, yh)
+            return zh - sag, vz - hx * vx - hy * vy
+
+        t = _implicit_polish_2(t_p, ox, oy, oz, dx, dy, dz, _res_ft)
+        x = ox + t * dx
+        y = oy + t * dy
+        z = oz + t * dz
+        sag_f, hx_f, hy_f = surface._sag_and_grad(x, y)
+        f_final = z - sag_f
+        ft_final = dz - hx_f * dx - hy_f * dy
+        r2 = x * x + y * y
+        radicand = 1.0 - (1.0 + surface.kappa) * surface.c * surface.c * r2
+        valid = (radicand >= 0.0) & (xp.abs(f_final) < 1e-7) & (xp.abs(ft_final) > 1e-12)
+        if not allow_backward:
+            valid = valid & (t >= 0.0)
         return SurfaceHit(t=t, x=x, y=y, valid=valid)

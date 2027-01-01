@@ -246,6 +246,7 @@ class Solution:
             bindings=simulation.bindings,
             probe_frames=simulation._probe_frames,
             dag_runner=simulation._dag_runner,
+            polychromatic_runner=simulation._polychromatic_runner,
         )
 
     @property

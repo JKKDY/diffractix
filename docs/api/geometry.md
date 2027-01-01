@@ -45,3 +45,7 @@ Define 3D reference frames, relative poses, spatial symmetries, and surface shap
 ::: diffractix.Asphere
     options:
       heading_level: 3
+
+::: diffractix.ZernikeSurface
+    options:
+      heading_level: 3

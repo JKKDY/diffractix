@@ -8,6 +8,7 @@ from .gaussian import GaussianBeam, GaussianFamily, gaussian_family
 from .modal import ModalBeam, ModalFamily, modal_family
 from .moment import MomentBeam, MomentFamily, moment_family
 from .plane_wave import PlaneWave, PlaneWaveFamily, plane_wave_family
+from .polychromatic import Polychromatic
 from .protocols import (
     BeamletLike,
     BeamletState,
@@ -44,6 +45,7 @@ __all__ = [
     "Ray",
     "RayBundle",
     "Field",
+    "Polychromatic",
     # Family classes & singletons
     "PlaneWaveFamily",
     "GaussianFamily",

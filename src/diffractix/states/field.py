@@ -48,6 +48,12 @@ from diffractix.kernels.reconstruct import (
     reconstruct_paired_trace_scalar,
     reconstruct_paired_trace_vector,
 )
+from diffractix.kernels.zernike import (
+    compute_mtf,
+    mtf_slices as _mtf_slices_kernel,
+    strehl_from_rms,
+    zernike_fit,
+)
 from diffractix.simulation.info import CompiledStage
 from diffractix.states.family import Family
 from diffractix.states.protocols import Diagnostics, FieldGridHint, FieldLike
@@ -935,6 +941,99 @@ class Field(Beam):
         """ISO 11146 second-moment beam radii ``[wx, wy]`` [m]."""
         _, wx, wy, _ = second_moment_width(self.irradiance, self.x, self.y)
         return xp.stack([wx, wy])
+
+    @property
+    def psf(self) -> Any:
+        """Normalized 2D spatial irradiance ``I_z / sum(I_z)``."""
+        irr = self.irradiance
+        total = xp.sum(irr)
+        valid = total > 1e-30
+        total_safe = xp.where(valid, total, 1.0)
+        return xp.where(valid, irr / total_safe, 0.0)
+
+    def mtf(self) -> tuple[Any, Any, Any]:
+        """Return centered 2D MTF ``(mtf_2d, fx, fy)`` with ``fx, fy`` in cycles/m."""
+        return compute_mtf(self.irradiance, self.dx, self.dy)
+
+    def mtf_slices(self) -> tuple[Any, Any, Any, Any]:
+        """Return 1D tangential and sagittal MTF slices ``(fx_pos, mtf_x, fy_pos, mtf_y)``."""
+        return _mtf_slices_kernel(self.irradiance, self.dx, self.dy)
+
+    def zernike(self, radius: float, *, max_order: int = 4) -> tuple[Any, tuple[tuple[int, int], ...]]:
+        """Fit Zernike OPD coefficients [m] (``phase / k_vac``) to the dominant spatial mode inside ``radius``.
+
+        Operates on wrapped principal-value phase (valid for ``< +-pi`` peak-to-valley
+        deviation after global piston removal; no 2D phase unwrapping is performed).
+        """
+        state = self._numeric_state()
+        spatial = _ensure_domain(state, "space")
+        if spatial.layout == "radial":
+            spatial = spatial.to_cartesian()
+
+        psi = spatial.psi
+        if psi.ndim == 2:
+            u = psi
+        elif psi.ndim == 3:
+            k_idx = 0
+            if psi.shape[0] > 1:
+                e_k = xp.sum(xp.real(psi) ** 2 + xp.imag(psi) ** 2, axis=(1, 2))
+                try:
+                    k_idx = int(np.argmax([_to_host_float(e_k[i]) for i in range(psi.shape[0])]))
+                except (TypeError, ValueError, *tracing_errors()):
+                    k_idx = 0
+            u = psi[k_idx]
+        else:
+            k_idx = 0
+            p_idx = 0
+            if psi.shape[0] > 1:
+                e_k = xp.sum(xp.real(psi) ** 2 + xp.imag(psi) ** 2, axis=(1, 2, 3))
+                try:
+                    k_idx = int(np.argmax([_to_host_float(e_k[i]) for i in range(psi.shape[0])]))
+                except (TypeError, ValueError, *tracing_errors()):
+                    k_idx = 0
+            if psi.shape[1] > 1:
+                e_p = xp.sum(xp.real(psi[k_idx]) ** 2 + xp.imag(psi[k_idx]) ** 2, axis=(1, 2))
+                try:
+                    p_idx = int(np.argmax([_to_host_float(e_p[i]) for i in range(psi.shape[1])]))
+                except (TypeError, ValueError, *tracing_errors()):
+                    p_idx = 0
+            u = psi[k_idx, p_idx]
+
+        mag_sq = xp.real(u) ** 2 + xp.imag(u) ** 2
+        peak = xp.max(mag_sq)
+        dark_mask = mag_sq > (1e-24 * xp.where(peak > 0.0, peak, 1.0))
+
+        X, Y = xp.meshgrid(spatial.x, spatial.y, indexing="xy")
+        inv_r = 1.0 / radius
+        in_pupil = ((X * inv_r) ** 2 + (Y * inv_r) ** 2) <= 1.0
+        pupil_mask = dark_mask & in_pupil
+        pupil_w = xp.where(pupil_mask, 1.0, 0.0)
+
+        mean_c = xp.sum(u * pupil_w)
+        mean_mag_sq = xp.real(mean_c) ** 2 + xp.imag(mean_c) ** 2
+        mean_valid = mean_mag_sq > 1e-30
+        mean_mag = xp.where(mean_valid, xp.sqrt(xp.where(mean_valid, mean_mag_sq, 1.0)), 1.0)
+        mean_c_safe = xp.where(mean_valid, mean_c, 1.0 + 0.0j)
+        mean_phasor = mean_c_safe / mean_mag
+        phi_mean = xp.arctan2(xp.imag(mean_c_safe), xp.real(mean_c_safe))
+
+        u_centered = xp.where(dark_mask, u * xp.conj(mean_phasor), 1.0 + 0.0j)
+        phase = xp.arctan2(xp.imag(u_centered), xp.real(u_centered)) + phi_mean
+        opd = phase / spatial.k_vac
+
+        return zernike_fit(opd, X, Y, radius, max_order=max_order, mask=dark_mask)
+
+    def strehl(self, radius: float, *, max_order: int = 4) -> Any:
+        """Compute Marechal Strehl ratio from piston/tilt-removed Zernike RMS OPD (``n >= 2``)."""
+        state = self._numeric_state()
+        coeffs, _ = state.zernike(radius, max_order=max_order)
+        if int(xp.shape(coeffs)[0]) <= 3:
+            return 1.0 + 0.0 * xp.sum(coeffs)
+        ho = coeffs[3:]
+        rms_sq = xp.sum(ho * ho)
+        pos = rms_sq > 0.0
+        rms_opd = xp.where(pos, xp.sqrt(xp.where(pos, rms_sq, 1.0)), 0.0)
+        return strehl_from_rms(rms_opd, state.wavelength)
 
 
 # ---------------------------------------------------------------------------

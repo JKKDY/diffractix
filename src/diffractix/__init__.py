@@ -9,7 +9,7 @@ except PackageNotFoundError:  # running from a source tree that was never instal
 
 # Core & units
 from . import units
-from .core import OpticalBase
+from .core import OpticalBase, cauchy, sellmeier
 
 # Geometry
 from .geometry import (
@@ -23,6 +23,7 @@ from .geometry import (
     Surface,
     SurfaceHit,
     Symmetry,
+    ZernikeSurface,
 )
 
 # States & open family contract
@@ -37,6 +38,7 @@ from .states import (
     MomentBeam,
     OpticalState,
     PlaneWave,
+    Polychromatic,
     Ray,
     RayBundle,
     families,
@@ -116,6 +118,8 @@ __all__ = [
     # Core & units
     "OpticalBase",
     "units",
+    "sellmeier",
+    "cauchy",
     # Geometry
     "Frame",
     "RelativePose",
@@ -127,6 +131,7 @@ __all__ = [
     "Cylinder",
     "Conic",
     "Asphere",
+    "ZernikeSurface",
     # States & families
     "OpticalState",
     "Beam",
@@ -141,6 +146,7 @@ __all__ = [
     "Ray",
     "RayBundle",
     "Field",
+    "Polychromatic",
     # Elements & public representation protocols
     "OpticalElement",
     "Paraxial2x2",

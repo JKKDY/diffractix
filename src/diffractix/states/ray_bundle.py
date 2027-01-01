@@ -18,7 +18,7 @@ from diffractix.elements.protocols import (
     PhaseGradient,
     is_identity_element,
 )
-from diffractix.geometry import Asphere, Conic, Frame, PlaneSurface, Sphere, Surface
+from diffractix.geometry import Asphere, Conic, Frame, PlaneSurface, Sphere, Surface, ZernikeSurface
 from diffractix.graph import InputNode, Node, Symbol
 from diffractix.kernels.fresnel import (
     _outgoing_sqrt,
@@ -34,6 +34,7 @@ from diffractix.kernels.rays import (
     ray_mask_deflect,
     snell_vector,
 )
+from diffractix.kernels.zernike import zernike_fit
 from diffractix.simulation.info import CompiledStage
 from diffractix.states.family import Family
 from diffractix.states.protocols import Diagnostics, RayLike, RayState
@@ -158,6 +159,11 @@ def _intersect_surface(surface: Surface, X: Any, d: Any) -> tuple[Any, Any, Any]
         return intersect_asphere(
             X, d, surface.c, surface.kappa, surface.coeffs, allow_backward=True
         )
+    if isinstance(surface, ZernikeSurface):
+        hit = surface.intersect(X, d, allow_backward=True)
+        X_arr = _as_array(X)
+        d_arr = _as_array(d)
+        return hit.t, X_arr + hit.t[..., None] * d_arr, hit.valid
     hit = surface.intersect(X, d)
     return intersect_implicit_surface(
         X, d, hit.t, surface.height, surface.normal, allow_backward=True
@@ -439,6 +445,17 @@ class RayBundle(OpticalState):
         dy = self.X[:, 1] - c[1]
         var = xp.sum(w * (dx * dx + dy * dy)) / safe_total
         return _safe_sqrt(var)
+
+    def zernike(self, radius: float, *, max_order: int = 4) -> tuple[Any, tuple[tuple[int, int], ...]]:
+        """Fit Zernike OPD coefficients [m] to ``self.opl`` over valid rays inside ``radius``."""
+        return zernike_fit(
+            self.opl,
+            self.X[:, 0],
+            self.X[:, 1],
+            radius,
+            max_order=max_order,
+            mask=self.valid,
+        )
 
 
 # ---------------------------------------------------------------------------

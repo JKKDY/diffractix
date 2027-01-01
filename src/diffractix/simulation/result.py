@@ -122,6 +122,8 @@ class SimulationResult:
         final: OpticalState,
         states: Sequence[OpticalState],
         probe_records: Sequence[ProbeRecord],
+        by_wavelength: Sequence[SimulationResult] | None = None,
+        wavelengths: Sequence[float] | None = None,
     ):
         self.theta = xp.array(theta)
         self.parameter_data = tuple(parameter_data)
@@ -131,6 +133,8 @@ class SimulationResult:
         self._final = final
         self.states = tuple(states)
         self._probe_records = tuple(probe_records)
+        self._by_wavelength = None if by_wavelength is None else tuple(by_wavelength)
+        self._wavelengths = None if wavelengths is None else tuple(float(w) for w in wavelengths)
 
         if len(self.theta) != len(self.parameter_data):
             raise ValueError("theta and parameter_data must have the same length.")
@@ -165,6 +169,19 @@ class SimulationResult:
     def stages(self) -> tuple[Stage, ...]:
         """Recorded stages in propagation order."""
         return tuple(self.Stage(record) for record in self._probe_records)
+
+    @property
+    def by_wavelength(self) -> tuple[SimulationResult, ...]:
+        """Per-wavelength ``SimulationResult``s (length 1 for monochromatic runs)."""
+        return (self,) if self._by_wavelength is None else self._by_wavelength
+
+    @property
+    def wavelengths(self) -> tuple[float, ...]:
+        """Wavelengths [m] simulated in this result."""
+        if self._wavelengths is not None:
+            return self._wavelengths
+        wl = getattr(self._source, "wavelength", None)
+        return () if wl is None else (wl,)
 
     def view(self) -> SimulationResultView:
         """Return a read-only view of this result for solver callbacks."""
@@ -216,6 +233,14 @@ class SimulationResultView:
     def stages(self) -> tuple[SimulationResult.Stage, ...]:
         return self._result.stages
 
+    @property
+    def by_wavelength(self) -> tuple[SimulationResultView, ...]:
+        return tuple(res.view() for res in self._result.by_wavelength)
+
+    @property
+    def wavelengths(self) -> tuple[float, ...]:
+        return self._result.wavelengths
+
     def __getitem__(self, key: Any) -> SimulationResult.Stage:
         return self._result[key]
 
@@ -238,12 +263,16 @@ class ResultSymbolKey:
     kind: ResultSymbolKind
     index: int | None = None
     name: str | None = None
+    channel: int | None = None
 
 
 def resolve_symbol(key: Any, result: SimulationResult) -> Any:
     """Return the value a result Symbol's key stands for in a ``SimulationResult``."""
     if not isinstance(key, ResultSymbolKey):
         raise KeyError(f"Unsupported runtime Symbol: {key!r}.")
+
+    if key.channel is not None:
+        result = result.by_wavelength[key.channel]
 
     if key.kind is ResultSymbolKind.INITIAL:
         return getattr(result.initial, key.name)
@@ -274,10 +303,17 @@ class SimulationResultTracer:
     class SymbolicState:
         """Symbolic state whose attribute reads emit ``ResultSymbolKey`` Symbols."""
 
-        def __init__(self, state: OpticalState, kind: ResultSymbolKind, index: int | None = None):
+        def __init__(
+            self,
+            state: OpticalState,
+            kind: ResultSymbolKind,
+            index: int | None = None,
+            channel: int | None = None,
+        ):
             self._state = state
             self._kind = kind
             self._index = index
+            self._channel = channel
 
         def __getattr__(self, name: str):
             state_type = type(self._state).__name__
@@ -299,7 +335,7 @@ class SimulationResultTracer:
                 raise SymbolicControlFlowError(
                     f"State method {state_type}.{name} requires runtime evaluation."
                 )
-            return _ResultSymbol(ResultSymbolKey(self._kind, self._index, name))
+            return _ResultSymbol(ResultSymbolKey(self._kind, self._index, name, self._channel))
 
         def __bool__(self):
             raise SymbolicControlFlowError("Symbolic values cannot be used as Python booleans.")
@@ -317,29 +353,30 @@ class SimulationResultTracer:
     class OpticalStage:
         """Symbolic stage mirroring ``SimulationResult.Stage``."""
 
-        def __init__(self, state: OpticalState, index: int):
+        def __init__(self, state: OpticalState, index: int, channel: int | None = None):
             self._state = state
             self._index = index
+            self._channel = channel
 
         @property
         def before(self):
             return SimulationResultTracer.SymbolicState(
-                self._state, ResultSymbolKind.BEFORE, self._index
+                self._state, ResultSymbolKind.BEFORE, self._index, self._channel
             )
 
         @property
         def after(self):
             return SimulationResultTracer.SymbolicState(
-                self._state, ResultSymbolKind.AFTER, self._index
+                self._state, ResultSymbolKind.AFTER, self._index, self._channel
             )
 
         @property
         def z_start(self):
-            return Symbol(ResultSymbolKey(ResultSymbolKind.Z_START, self._index))
+            return Symbol(ResultSymbolKey(ResultSymbolKind.Z_START, self._index, channel=self._channel))
 
         @property
         def z_end(self):
-            return Symbol(ResultSymbolKey(ResultSymbolKind.Z_END, self._index))
+            return Symbol(ResultSymbolKey(ResultSymbolKind.Z_END, self._index, channel=self._channel))
 
         def __bool__(self):
             raise SymbolicControlFlowError("Symbolic values cannot be used as Python booleans.")
@@ -354,8 +391,16 @@ class SimulationResultTracer:
                 "Symbolic stages cannot be compared in Python control flow."
             )
 
-    def __init__(self, element_data: Sequence[ElementData], state: OpticalState):
+    def __init__(
+        self,
+        element_data: Sequence[ElementData],
+        state: OpticalState,
+        *,
+        channel: int | None = None,
+    ):
+        self._element_data = tuple(element_data)
         self._state = state
+        self._channel = channel
         self._recorded_positions: dict[int, list[int]] = {}
         unrecorded: set[int] = set()
         stage_count = 0
@@ -372,19 +417,42 @@ class SimulationResultTracer:
 
     @property
     def source(self):
-        return self.SymbolicState(self._state, ResultSymbolKind.INITIAL)
+        return self.SymbolicState(self._state, ResultSymbolKind.INITIAL, channel=self._channel)
 
     @property
     def initial(self):
-        return self.SymbolicState(self._state, ResultSymbolKind.INITIAL)
+        return self.SymbolicState(self._state, ResultSymbolKind.INITIAL, channel=self._channel)
 
     @property
     def final(self):
-        return self.SymbolicState(self._state, ResultSymbolKind.FINAL)
+        return self.SymbolicState(self._state, ResultSymbolKind.FINAL, channel=self._channel)
 
     @property
     def stages(self):
-        return tuple(self.OpticalStage(self._state, index) for index in range(self._stage_count))
+        return tuple(
+            self.OpticalStage(self._state, index, channel=self._channel)
+            for index in range(self._stage_count)
+        )
+
+    @property
+    def by_wavelength(self) -> tuple[SimulationResultTracer, ...]:
+        from diffractix.states.polychromatic import Polychromatic
+
+        if self._channel is None and isinstance(self._state, Polychromatic):
+            return tuple(
+                SimulationResultTracer(self._element_data, st, channel=i)
+                for i, st in enumerate(self._state.states)
+            )
+        return (self,)
+
+    @property
+    def wavelengths(self) -> tuple[float, ...]:
+        from diffractix.states.polychromatic import Polychromatic
+
+        if self._channel is None and isinstance(self._state, Polychromatic):
+            return self._state.wavelengths
+        wl = getattr(self._state, "wavelength", None)
+        return () if wl is None else (wl,)
 
     def __getitem__(self, key: Any):
         if isinstance(key, tuple):
@@ -396,4 +464,4 @@ class SimulationResultTracer:
         idx = _lookup_probe_index(
             self._recorded_positions, self._unrecorded_ids, element, occurrence
         )
-        return self.OpticalStage(self._state, idx)
+        return self.OpticalStage(self._state, idx, channel=self._channel)

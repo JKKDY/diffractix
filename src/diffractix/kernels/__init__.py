@@ -14,6 +14,7 @@ from . import (
     radial,
     rays,
     reconstruct,
+    zernike,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "radial",
     "rays",
     "reconstruct",
+    "zernike",
 ]
